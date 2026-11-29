@@ -223,6 +223,16 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs pack --out ~/Desktop
 
 The generated archive excludes `node_modules`, `.git`, and `~/.config/antigravity-feishu/`, so it contains zero personal credentials.
 
+## Companion Plugin: `mac-control`
+
+Need to drive native macOS desktop apps from Feishu/Lark on your phone (e.g., reloading an Obsidian plugin, clicking UI buttons, and sending a screenshot back)? Pair `feishu-remote` with [**`antigravity-mac-control`**](https://github.com/handais/antigravity-mac-control):
+
+1. Send a desktop instruction from mobile Feishu;
+2. Local Antigravity executes native app CLIs + `mac-control` GUI actions with Retina 2x coordinate mapping, CJK IME paste protection, live click-through Swift HUD feedback, and automatic modifier cleanup;
+3. `feishu-remote`'s `feishu_send_file` MCP tool delivers the captured PNG screenshot straight back to your phone.
+
+---
+
 ## Acknowledgments
 
 Thanks to the [LINUX DO](https://linux.do) community for support and discussions.

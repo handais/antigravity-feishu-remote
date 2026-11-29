@@ -436,6 +436,16 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs pack --out ~/Desktop
 
 ---
 
-## 五、致谢
+## 五、黄金搭档：搭配 `mac-control` 操控 Mac 桌面
+
+如果你需要在手机飞书里进一步操控 macOS 原生桌面软件（例如让本机 Antigravity 操作 Obsidian、微信或其它客户端并截屏回传），推荐配合同作者的 [**`antigravity-mac-control`**](https://github.com/handais/antigravity-mac-control) 插件一起使用：
+
+1. 在手机飞书给机器人下达桌面任务（如「帮我打开 Obsidian 重载插件并截张图发我」）；
+2. 本机 Antigravity 自动按 `mac-control` 的 CLI 优先策略完成交互，并用 Retina 自适应截屏抓取桌面画面（自带无焦点实时透明 HUD 与修饰键自动复位）；
+3. 再通过 `feishu-remote` 自带的 `feishu_send_file` MCP 工具，把桌面截图直接回传到手机飞书。
+
+---
+
+## 六、致谢
 
 感谢 [LINUX DO](https://linux.do) 社区的支持与交流。
