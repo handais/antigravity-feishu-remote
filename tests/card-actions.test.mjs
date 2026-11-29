@@ -235,8 +235,24 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     const opsRes = await handleCardAction(ctx, makeEvent({ cmd: 'ops', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.ok(JSON.stringify(opsRes.card).includes('运维与自迭代'));
 
+    const beforePatched = calls.patchedCards.length;
+    const beforeSent = calls.sentCards.length;
     const checkRes = await handleCardAction(ctx, makeEvent({ cmd: 'preflight', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
-    assert.equal(checkRes.toast.type, 'success');
+    if (checkRes.toast.type === 'success') {
+      assert.ok(JSON.stringify(checkRes.card).includes('通过'));
+    } else {
+      assert.equal(checkRes.toast.type, 'info');
+      assert.ok(String(checkRes.toast.content || '').includes('代码体检'));
+      const deadline = Date.now() + 10000;
+      let delivered = null;
+      while (Date.now() < deadline) {
+        delivered = calls.patchedCards.slice(beforePatched)[0] || calls.sentCards.slice(beforeSent)[0] || null;
+        if (delivered) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(delivered, 'Expected deferred preflight card delivery after callback budget timeout');
+      assert.ok(JSON.stringify(delivered).includes('通过'));
+    }
 
     const gitRes = await handleCardAction(ctx, makeEvent({ cmd: 'git', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.equal(gitRes.toast.type, 'info');
