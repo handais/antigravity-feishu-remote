@@ -14,11 +14,11 @@ import {
 const env = createTestEnv('feishu-cmd-boards-');
 let config;
 
-const { loadConfig, loadState, saveConfig, saveState } = await import('../scripts/lib/config.mjs');
+const { loadConfig, loadState, resolveRiskyApprovalEnabled, saveConfig, saveState } = await import('../scripts/lib/config.mjs');
 const { buildAgySkillsCard, consumePendingCommand } = await import('../scripts/lib/feishu-api.mjs');
 const { handleBotMenuEvent, handleCardAction } = await import('../scripts/lib/card-actions.mjs');
 const { handleSlashCommand } = await import('../scripts/lib/slash-commands.mjs');
-const { createTaskRunner } = await import('../scripts/lib/task-runner.mjs');
+const { createTaskRunner, resolveTurnExecutionOverrides } = await import('../scripts/lib/task-runner.mjs');
 const {
   buildPlanBoardCard,
   buildScheduleBoardCard,
@@ -346,6 +346,27 @@ describe('command-boards dashboards, telemetry & missing menu commands', () => {
     assert.equal(discardRes.toast.type, 'info');
     assert.equal(loadState().chats.oc_board_p2p.conversationId, '');
 
+    // 6b. guard_toggle inside goal board toggles risky approval and refreshes Goal board in place
+    assert.equal(resolveRiskyApprovalEnabled(loadConfig()), true);
+    const guardOffRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'guard_toggle', board: 'goal', inplace: true }),
+    );
+    assert.equal(guardOffRes.toast.type, 'warning');
+    assert.equal(resolveRiskyApprovalEnabled(loadConfig()), false);
+    assert.ok(guardOffRes.card?.data?.header?.title?.content.includes('/goal'));
+    assert.ok(JSON.stringify(guardOffRes.card?.data).includes('⚪ 高危审批:关'));
+    assertCardColumnBudget(guardOffRes.card?.data);
+
+    const guardOnRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'guard_toggle', board: 'goal', inplace: true }),
+    );
+    assert.equal(guardOnRes.toast.type, 'success');
+    assert.equal(resolveRiskyApprovalEnabled(loadConfig()), true);
+    assert.ok(JSON.stringify(guardOnRes.card?.data).includes('🛡️ 高危审批:开'));
+    assertCardColumnBudget(guardOnRes.card?.data);
+
     // 7. Bot menu events open each board directly
     for (const menuKey of ['menu_goal', 'menu_swarm', 'menu_schedule', 'menu_plan']) {
       await handleBotMenuEvent(ctx, {
@@ -453,14 +474,17 @@ describe('command-boards dashboards, telemetry & missing menu commands', () => {
     assert.ok(swarmActiveJson.includes('📊 汇总实时进展'));
 
     const scenarioFile = path.join(env.root, 'board-agy-scenario.json');
+    const argsLogFile = path.join(env.root, 'board-agy-args.jsonl');
     const fakeAgyScript = `
 import fs from 'node:fs';
 const scenarioPath = ${JSON.stringify(scenarioFile)};
+const argsLogPath = ${JSON.stringify(argsLogFile)};
 const args = process.argv.slice(2);
 if (args[0] === 'models') {
   console.log('gemini-4-neon-high\\tGemini 4 Neon (High)');
   process.exit(0);
 }
+fs.appendFileSync(argsLogPath, JSON.stringify(args) + '\\n');
 const queue = JSON.parse(fs.readFileSync(scenarioPath, 'utf8'));
 const step = queue.shift() || { conversationId: 'conv-plan-run', response: 'Plan ready' };
 fs.writeFileSync(scenarioPath, JSON.stringify(queue, null, 2));
@@ -473,13 +497,59 @@ console.log(JSON.stringify({ event: 'result', status: 'SUCCESS', stats: { durati
     cfg.agy.bin = fakeAgyBin;
     saveConfig(cfg);
 
+    // Per-turn /goal execution overrides: auto-escalate to full + unlimited without overriding explicit plan mode
+    assert.deepEqual(
+      resolveTurnExecutionOverrides({
+        promptText: '/goal 跑通回归',
+        chatState: { mode: 'auto', timeoutSeconds: 3600 },
+        config: loadConfig(),
+      }),
+      {
+        isGoalTurn: true,
+        effectiveMode: 'full',
+        effectiveTimeoutSeconds: 0,
+        goalAutoFull: true,
+        goalAutoUnlimited: true,
+      },
+    );
+    assert.deepEqual(
+      resolveTurnExecutionOverrides({
+        promptText: '/goal 只读盘点',
+        chatState: { mode: 'plan', timeoutSeconds: 3600 },
+        config: loadConfig(),
+      }),
+      {
+        isGoalTurn: true,
+        effectiveMode: 'plan',
+        effectiveTimeoutSeconds: 0,
+        goalAutoFull: false,
+        goalAutoUnlimited: true,
+      },
+    );
+    assert.deepEqual(
+      resolveTurnExecutionOverrides({
+        promptText: '普通问答',
+        chatState: { mode: 'auto', timeoutSeconds: 3600 },
+        config: loadConfig(),
+      }),
+      {
+        isGoalTurn: false,
+        effectiveMode: 'auto',
+        effectiveTimeoutSeconds: 3600,
+        goalAutoFull: false,
+        goalAutoUnlimited: false,
+      },
+    );
+
     fs.writeFileSync(
       scenarioFile,
       JSON.stringify([
         { conversationId: 'conv-plan-run', response: '## 实施计划\n1. 调整配置\n2. 运行单测' },
         { conversationId: 'conv-grill-run', response: '请问你想优先解决哪个场景？' },
+        { conversationId: 'conv-goal-run', response: 'Goal 已完成全部回归检查' },
       ]),
     );
+    fs.writeFileSync(argsLogFile, '', 'utf8');
 
     const { client, calls } = createMockFeishuClient();
     const activeRuns = new Map();
@@ -516,5 +586,35 @@ console.log(JSON.stringify({ event: 'result', status: 'SUCCESS', stats: { durati
     const grillCardJson = JSON.stringify(calls.cardkitUpdates.at(-1).card);
     assert.equal(grillCardJson.includes('✅ 按计划执行'), false);
     assert.ok(grillCardJson.includes('🧭 Plan 看板'));
+
+    // Reset oc_board_p2p to auto + 3600s and verify /goal escalates per-turn without polluting saved chatState
+    const stGoalBefore = loadState();
+    stGoalBefore.chats.oc_board_p2p.mode = 'auto';
+    stGoalBefore.chats.oc_board_p2p.timeoutSeconds = 3600;
+    saveState(stGoalBefore);
+
+    await runner.enqueueOrExecutePrompt({
+      text: '/goal 跑通回归',
+      displayPreview: '/goal 跑通回归',
+      chatId: 'oc_board_p2p',
+      openId: 'ou_test_owner',
+      messageId: 'om_user_goal_1',
+      sessionKey: 'oc_board_p2p',
+      config: loadConfig(),
+    });
+
+    await waitUntil(() => calls.cardkitUpdates.length > 2 && activeRuns.size === 0);
+    const goalArgsList = fs.readFileSync(argsLogFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const goalCliArgs = goalArgsList.at(-1);
+    assert.ok(goalCliArgs.includes('--dangerously-skip-permissions'));
+    assert.equal(goalCliArgs.includes('--print-timeout'), false);
+
+    const goalCardJson = JSON.stringify(calls.cardkitUpdates.at(-1).card);
+    assert.ok(goalCardJson.includes('模式 full(goal自动)'));
+    assert.ok(goalCardJson.includes('不限时'));
+    assert.ok(goalCardJson.includes('🎯 Goal 看板'));
+
+    assert.equal(loadState().chats.oc_board_p2p.mode, 'auto');
+    assert.equal(loadState().chats.oc_board_p2p.timeoutSeconds, 3600);
   });
 });

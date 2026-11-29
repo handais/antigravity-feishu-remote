@@ -515,44 +515,41 @@ export function buildGoalBoardCard({
   telemetry = null,
 } = {}) {
   const timeoutSec = resolveEffectiveTimeoutSeconds(chatState, config);
-  const timeoutReady = timeoutSec === 0;
   const mode = chatState?.mode || config?.agy?.defaultMode || 'auto';
+  const resumeMode = config?.agy?.defaultMode && config.agy.defaultMode !== 'plan' ? config.agy.defaultMode : 'auto';
   const guardEnabled = resolveRiskyApprovalEnabled(config);
   const activePending = getActivePendingCommand(chatState);
   const goalArmed = activePending?.prefix === '/goal';
   const data = telemetry || inspectCommandBoardTelemetry(chatState?.conversationId);
 
   const lines = [
-    `- **超时设置**：${timeoutReady ? '✅ 不限时（适合长耗时目标）' : `⚠️ \`${formatTimeoutLabel(timeoutSec)}\`（长任务易中途超时）`}`,
-    `- **执行权限**：${mode === 'full' ? '⚡ `full`（全权执行）' : `🛡️ \`${mode}\`${guardEnabled ? ' · 高危审批已开' : ''}`}`,
+    `- **本轮策略**：${mode === 'plan' ? '⚠️ 当前为 `plan` 只读模式（发 `/goal` 自动不限时，但不会越过只读模式，请先切出只读）' : '✅ 发 `/goal` 本轮自动 **不限时 + `full` 全权**（不改写后续普通对话设置）'}`,
+    `- **高危命令审批**：${guardEnabled ? '🛡️ 已开启（拦截 `rm -rf` / 强推 / 敏感目录写入）' : '⚪ 已关闭（高危命令不再拦截，请谨慎无人值守）'}`,
+    `- **会话默认**：模式 \`${mode}\` · 超时 \`${formatTimeoutLabel(timeoutSec)}\``,
     `- **运行状态**：${isRunning ? '⏳ 任务执行中' : '🟢 空闲'}${chatState?.conversationId ? ` · 会话 \`${chatState.conversationId.slice(0, 8)}\`` : ''}`,
     goalArmed
       ? '- **已预选命令**：🎯 `/goal`（下条消息直接发目标描述即可启动）'
-      : '- **快速启动**：点下方「🚀 不限时+预选 /goal」一步配齐，再发送你的目标描述',
+      : '- **快速启动**：点下方「🎯 预选 /goal」或直接发送 `/goal 你的目标`',
   ];
   lines.push(...formatStepChecklistLines(data.steps));
 
-  const prepRow1 = [
+  const actionRow = [
     {
-      label: '🚀 不限时+预选 /goal',
-      type: !timeoutReady || !goalArmed ? 'primary' : 'default',
-      value: { cmd: 'goal_prepare', setUnlimited: true, arm: true, inplace: true },
-    },
-    {
-      label: '⚡ 全权+不限时+预选',
-      value: { cmd: 'goal_prepare', setUnlimited: true, setFull: true, arm: true, inplace: true },
-    },
-  ];
-  const prepRow2 = [
-    {
-      label: timeoutReady ? '⏱️ 恢复60m' : '⏱️ 切不限时',
-      value: { cmd: 'board_set_timeout', arg: timeoutReady ? '60m' : '0', board: 'goal', inplace: true },
-    },
-    {
-      label: goalArmed ? '✅ /goal' : '🎯 预选 /goal',
-      type: goalArmed ? 'primary' : 'default',
+      label: goalArmed ? '✅ 已预选 /goal' : '🎯 预选 /goal',
+      type: 'primary',
       value: { cmd: 'board_arm_cmd', arg: '/goal', board: 'goal', inplace: true },
     },
+    ...(mode === 'plan'
+      ? [{ label: '🤖 切出只读模式', value: { cmd: 'board_set_mode', arg: resumeMode, board: 'goal', inplace: true } }]
+      : []),
+    {
+      label: guardEnabled ? '🛡️ 高危审批:开' : '⚪ 高危审批:关',
+      type: guardEnabled ? 'default' : 'danger',
+      value: { cmd: 'guard_toggle', board: 'goal', inplace: true },
+    },
+    ...(goalArmed
+      ? [{ label: '❌ 取消预选', value: { cmd: 'board_arm_cmd', arg: '/goal', board: 'goal', inplace: true } }]
+      : []),
   ];
 
   const navRow = [
@@ -568,9 +565,9 @@ export function buildGoalBoardCard({
     markdown: lines.join('\n'),
     sections: [
       {
-        title: '🚀 一键启动准备',
+        title: '🚀 启动与安全开关',
         divider: true,
-        rows: [prepRow1, prepRow2],
+        rows: [actionRow],
       },
       {
         title: '📡 进度与导航',
@@ -578,7 +575,7 @@ export function buildGoalBoardCard({
         rows: [navRow],
       },
     ],
-    footer: '发 /goal（不带内容）或通过命令菜单可随时打开本看板',
+    footer: '发 /goal <目标> 自动不限时+全权 · 需放开或开启高危审批可点上方按钮一键切换',
   });
 }
 

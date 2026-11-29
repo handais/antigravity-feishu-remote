@@ -8,6 +8,7 @@ import {
   chunkButtons,
   sendLocalMedia,
 } from '../feishu-api.mjs';
+import { buildGoalBoardCard } from '../command-boards.mjs';
 import { collectTurnDiffAsync, formatUptime, toastCardResponse } from '../bridge-helpers.mjs';
 import {
   buildApprovalCard,
@@ -288,7 +289,13 @@ export async function handleArtifactAction(actionCtx) {
               isRunning: actionCtx.anyBusy?.() || false,
               uptimeText: formatUptime(Date.now() - (actionCtx.startedAt || Date.now())),
             })
-          : renderPanel()
+          : value?.board === 'goal'
+            ? buildGoalBoardCard({
+                chatState: actionCtx.chatState,
+                config,
+                isRunning: Boolean(actionCtx.isRunning),
+              })
+            : renderPanel()
         : null,
     );
   }

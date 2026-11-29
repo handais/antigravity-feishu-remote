@@ -220,16 +220,42 @@ export function extractModifiedFilePath(toolName, parameters, cwd = '') {
   return path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(cwd || process.cwd(), trimmed);
 }
 
+export function resolveTurnExecutionOverrides({ promptText = '', chatState = {}, config = {} } = {}) {
+  const isGoalTurn = detectTurnCommandBoard(promptText, []).kind === 'goal';
+  const baseMode = chatState?.mode || config?.agy?.defaultMode || 'auto';
+  const baseTimeoutSeconds = resolveEffectiveTimeoutSeconds(chatState, config);
+  if (!isGoalTurn) {
+    return {
+      isGoalTurn: false,
+      effectiveMode: baseMode,
+      effectiveTimeoutSeconds: baseTimeoutSeconds,
+      goalAutoFull: false,
+      goalAutoUnlimited: false,
+    };
+  }
+  const goalAutoFull = baseMode !== 'plan' && baseMode !== 'full';
+  const effectiveMode = goalAutoFull ? 'full' : baseMode;
+  const goalAutoUnlimited = baseTimeoutSeconds !== 0;
+  return {
+    isGoalTurn: true,
+    effectiveMode,
+    effectiveTimeoutSeconds: 0,
+    goalAutoFull,
+    goalAutoUnlimited,
+  };
+}
+
 export function formatToolStatusMarkdown({
   cwd,
   mode,
+  modeBadge = '',
   effort = '',
   isTempFull = false,
   remainMin = 0,
   attachmentNote = '',
   toolEntries = [],
 }) {
-  const modeText = isTempFull ? `\`full\`（⏱️ 临时约 ${remainMin}m）` : `\`${mode}\``;
+  const modeText = modeBadge || (isTempFull ? `\`full\`（⏱️ 临时约 ${remainMin}m）` : `\`${mode}\``);
   const effortSegment = effort ? ` · 🎛️ \`${effort}\`` : '';
   const lines = [`📂 \`${cwd}\` · 🛡️ ${modeText}${effortSegment}`];
   if (attachmentNote) {
@@ -639,7 +665,13 @@ export function createTaskRunner({
         void removeMessageReaction(client, { messageId, reactionId: queueReactionId });
       }
 
-      const isTempFull = chatState.mode === 'full' && Number(chatState.fullExpiresAt || 0) > Date.now();
+      const turnOverrides = resolveTurnExecutionOverrides({ promptText: text, chatState, config });
+      const modeBadge = turnOverrides.goalAutoFull
+        ? '`full`（🎯 /goal 自动全权 · 不限时）'
+        : turnOverrides.isGoalTurn
+          ? `\`${turnOverrides.effectiveMode}\`（🎯 /goal 不限时）`
+          : '';
+      const isTempFull = !turnOverrides.goalAutoFull && turnOverrides.effectiveMode === 'full' && Number(chatState.fullExpiresAt || 0) > Date.now();
       const remainMin = isTempFull ? Math.max(1, Math.ceil((chatState.fullExpiresAt - Date.now()) / 60000)) : 0;
       const effectiveEffort = chatState.effort || config?.agy?.defaultEffort || '';
       const toolEntries = [];
@@ -649,7 +681,8 @@ export function createTaskRunner({
 
       const initialStatus = formatToolStatusMarkdown({
         cwd: chatState.cwd,
-        mode: chatState.mode,
+        mode: turnOverrides.effectiveMode,
+        modeBadge,
         effort: effectiveEffort,
         isTempFull,
         remainMin,
@@ -696,7 +729,8 @@ export function createTaskRunner({
         streamSession.updateStatus(
           formatToolStatusMarkdown({
             cwd: chatState.cwd,
-            mode: chatState.mode,
+            mode: turnOverrides.effectiveMode,
+            modeBadge,
             effort: actualEffort,
             isTempFull,
             remainMin,
@@ -713,7 +747,7 @@ export function createTaskRunner({
         openId,
         sessionKey: runKey,
         threadRootId,
-        mode: chatState.mode,
+        mode: turnOverrides.effectiveMode,
       };
       const handleTurnEvent = (evt) => {
         if (evt.kind === 'tool_start') {
@@ -776,7 +810,7 @@ export function createTaskRunner({
         }
       };
 
-      const effectiveTimeoutSeconds = resolveEffectiveTimeoutSeconds(chatState, config);
+      const effectiveTimeoutSeconds = turnOverrides.effectiveTimeoutSeconds;
       const effectiveConfig = effectiveTimeoutSeconds === (config?.agy?.timeoutSeconds ?? 3600)
         ? config
         : { ...config, agy: { ...(config?.agy || {}), timeoutSeconds: effectiveTimeoutSeconds } };
@@ -788,7 +822,7 @@ export function createTaskRunner({
             prompt: promptToRun,
             cwd: chatState.cwd,
             conversationId: chatState.conversationId,
-            mode: chatState.mode,
+            mode: turnOverrides.effectiveMode,
             model: chatState.model,
             effort: effortValue,
             timeoutSeconds: effectiveTimeoutSeconds,
@@ -810,7 +844,7 @@ export function createTaskRunner({
           prompt: promptToRun,
           cwd: chatState.cwd,
           conversationId: chatState.conversationId,
-          mode: chatState.mode,
+          mode: turnOverrides.effectiveMode,
           model: chatState.model,
           effort: effortValue,
           config: effectiveConfig,
@@ -911,7 +945,13 @@ export function createTaskRunner({
       if (usageText) {
         footerParts.push(usageText);
       }
-      footerParts.push(`模式 ${freshChat.mode}`);
+      if (turnOverrides.goalAutoFull) {
+        footerParts.push('模式 full(goal自动)', '不限时');
+      } else if (turnOverrides.isGoalTurn) {
+        footerParts.push(`模式 ${turnOverrides.effectiveMode}`, '不限时');
+      } else {
+        footerParts.push(`模式 ${freshChat.mode}`);
+      }
       if (actualEffort) {
         footerParts.push(`强度 ${actualEffort}`);
       } else if (effortFallbackUsed) {
