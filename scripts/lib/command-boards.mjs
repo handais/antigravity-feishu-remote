@@ -399,12 +399,11 @@ export function readTranscriptCommandTelemetry(conversationId, { maxTailBytes = 
 
 export function hasAsyncSessionActivity(conversationId) {
   if (!isSafeConversationId(conversationId)) return false;
-  const children = queryChildConversationsFromDb(conversationId, { maxDepth: 3 });
-  if (children.some((c) => !c.killed)) {
+  if (hasRunningChildSubagents(conversationId)) {
     return true;
   }
   const transcript = readTranscriptCommandTelemetry(conversationId);
-  return Boolean(transcript.hasAsyncActivity);
+  return transcript.schedules.some((s) => !s.cancelled && !s.elapsed);
 }
 
 function formatShortTime(rawTime) {
@@ -654,9 +653,10 @@ export function buildSwarmBoardCard({
     });
   }
 
+  const hasSwarmActivity = swarm.workers.length > 0 || keepAliveActive || isRunning;
   const monitorButtons = [
     { label: '🔄 刷新成员状态', value: { cmd: 'cmd_board', board: 'swarm', inplace: true } },
-    ...(convId ? [{ label: '📊 汇总实时进展', value: { cmd: 'board_quick_prompt', preset: 'swarm_status' } }] : []),
+    ...(convId && hasSwarmActivity ? [{ label: '📊 汇总实时进展', value: { cmd: 'board_quick_prompt', preset: 'swarm_status' } }] : []),
     ...(keepAliveActive ? [{ label: '🔌 释放保活', type: 'danger', value: { cmd: 'stop_keepalive', board: 'swarm', inplace: true } }] : []),
     ...(isRunning ? [{ label: '🛑 中止任务', type: 'danger', value: { cmd: 'stop', inplace: true } }] : []),
     { label: '🧩 命令菜单', value: { cmd: 'skills_menu', inplace: true } },
@@ -732,12 +732,15 @@ export function buildScheduleBoardCard({
     value: { cmd: 'board_arm_cmd', arg: '/schedule', board: 'schedule', inplace: true },
   });
 
+  const hasActiveSchedules = data.schedules.some((item) => !item.cancelled && !item.elapsed);
   const manageButtons = [
     { label: '🔄 刷新看板', value: { cmd: 'cmd_board', board: 'schedule', inplace: true } },
     ...(convId
       ? [
           { label: '📋 查询实时任务', value: { cmd: 'board_quick_prompt', preset: 'schedule_list' } },
-          { label: '🧹 取消全部定时', type: 'danger', value: { cmd: 'board_quick_prompt', preset: 'schedule_cancel_all' } },
+          ...(hasActiveSchedules
+            ? [{ label: '🧹 取消全部定时', type: 'danger', value: { cmd: 'board_quick_prompt', preset: 'schedule_cancel_all' } }]
+            : []),
         ]
       : []),
     { label: '🧩 命令菜单', value: { cmd: 'skills_menu', inplace: true } },
@@ -823,7 +826,7 @@ export function buildPlanBoardCard({
     },
   ];
 
-  if (convId) {
+  if (convId && (mode === 'plan' || Boolean(data.planSummary))) {
     sections.push({
       title: '✅ 计划审批闭环',
       divider: true,
@@ -860,7 +863,8 @@ export function detectTurnCommandBoard(promptText = '', toolsUsed = []) {
   const cmdMatch = normalized.match(/^\/(plan|grill-me|goal|swarm|teamwork|schedule)(?:\s|$)/i);
   if (cmdMatch) {
     const name = cmdMatch[1].toLowerCase();
-    if (name === 'plan' || name === 'grill-me') return { kind: 'plan' };
+    if (name === 'plan') return { kind: 'plan' };
+    if (name === 'grill-me') return { kind: 'grill' };
     if (name === 'goal') return { kind: 'goal' };
     if (name === 'swarm' || name === 'teamwork') return { kind: 'swarm' };
     if (name === 'schedule') return { kind: 'schedule' };

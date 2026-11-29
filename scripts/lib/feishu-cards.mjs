@@ -1719,6 +1719,7 @@ export function buildScopesCard({ scopes = [], granted = [], pending = [], apply
     row1.push({ label: '📨 重发管理员审批申请', type: 'primary', value: { cmd: 'scopes_apply', inplace: true } });
   }
   row1.push({ label: '🔄 刷新权限', value: { cmd: 'scopes', inplace: true } });
+  row1.push({ label: '🛠️ 返回设置', value: { cmd: 'system_menu', inplace: true } });
   row1.push({ label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } });
 
   return buildCard({
@@ -2068,7 +2069,10 @@ export function buildNotifyCard({ config } = {}) {
     buttonRows: [
       modeRow,
       idleRow,
-      [{ label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } }],
+      [
+        { label: '🛠️ 返回设置', value: { cmd: 'system_menu', inplace: true } },
+        { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } },
+      ],
     ],
     footer: '也可在聊天发送 /notify <on|away|off> 或 /mute',
   });

@@ -243,6 +243,7 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
 
     const scopesRes = await handleCardAction(ctx, makeEvent({ cmd: 'scopes', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.ok(JSON.stringify(scopesRes.card).includes('im:message'));
+    assert.ok(JSON.stringify(scopesRes.card).includes('"cmd":"system_menu"'));
 
     const applyRes = await handleCardAction(ctx, makeEvent({ cmd: 'scopes_apply', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.equal(applyRes.toast.type, 'success');
@@ -251,6 +252,7 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     const notifyRes = await handleCardAction(ctx, makeEvent({ cmd: 'notify_mode', arg: 'away', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.equal(notifyRes.toast.type, 'success');
     assert.equal(loadConfig().notifications.stopNotifyMode, 'away');
+    assert.ok(JSON.stringify(notifyRes.card).includes('"cmd":"system_menu"'));
 
     // Queue actions
     const qList = await handleCardAction(ctx, makeEvent({ cmd: 'queue_list', inplace: true }, 'ou_test_owner', 'oc_ops_1'));

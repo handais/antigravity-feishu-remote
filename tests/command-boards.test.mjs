@@ -20,6 +20,9 @@ const { handleBotMenuEvent, handleCardAction } = await import('../scripts/lib/ca
 const { handleSlashCommand } = await import('../scripts/lib/slash-commands.mjs');
 const { createTaskRunner } = await import('../scripts/lib/task-runner.mjs');
 const {
+  buildPlanBoardCard,
+  buildScheduleBoardCard,
+  buildSwarmBoardCard,
   detectTurnCommandBoard,
   inspectCommandBoardTelemetry,
   SCHEDULE_PRESET_TEMPLATES,
@@ -395,10 +398,59 @@ describe('command-boards dashboards, telemetry & missing menu commands', () => {
 
   it('detectTurnCommandBoard and task-runner attach contextual board/approval buttons on turn completion', async () => {
     assert.deepEqual(detectTurnCommandBoard('/plan 设计插件权限系统'), { kind: 'plan' });
-    assert.deepEqual(detectTurnCommandBoard('[agy] /grill-me 梳理需求'), { kind: 'plan' });
+    assert.deepEqual(detectTurnCommandBoard('[agy] /grill-me 梳理需求'), { kind: 'grill' });
     assert.deepEqual(detectTurnCommandBoard('/goal 跑通全量测试'), { kind: 'goal' });
     assert.deepEqual(detectTurnCommandBoard('/swarm 多端审查'), { kind: 'swarm' });
     assert.deepEqual(detectTurnCommandBoard('普通指令', ['schedule']), { kind: 'schedule' });
+
+    // Board button visibility on empty/ordinary sessions
+    const planIdleJson = JSON.stringify(buildPlanBoardCard({
+      chatState: { conversationId: 'conv-ordinary-1', mode: 'auto' },
+      config: loadConfig(),
+      telemetry: { steps: [], swarm: { workers: [] }, schedules: [], planSummary: '' },
+    }));
+    assert.equal(planIdleJson.includes('计划审批闭环'), false);
+    assert.equal(planIdleJson.includes('"cmd":"plan_decision"'), false);
+
+    const planActiveJson = JSON.stringify(buildPlanBoardCard({
+      chatState: { conversationId: 'conv-ordinary-1', mode: 'plan' },
+      config: loadConfig(),
+      telemetry: { steps: [], swarm: { workers: [] }, schedules: [], planSummary: '' },
+    }));
+    assert.ok(planActiveJson.includes('计划审批闭环'));
+    assert.ok(planActiveJson.includes('"cmd":"plan_decision"'));
+
+    const schedIdleJson = JSON.stringify(buildScheduleBoardCard({
+      chatState: { conversationId: 'conv-ordinary-1' },
+      config: loadConfig(),
+      telemetry: { steps: [], swarm: { workers: [] }, schedules: [{ kind: 'timer', durationSeconds: 60, cancelled: false, elapsed: true }], planSummary: '' },
+    }));
+    assert.equal(schedIdleJson.includes('🧹 取消全部定时'), false);
+
+    const schedActiveJson = JSON.stringify(buildScheduleBoardCard({
+      chatState: { conversationId: 'conv-ordinary-1' },
+      config: loadConfig(),
+      telemetry: { steps: [], swarm: { workers: [] }, schedules: [{ kind: 'timer', durationSeconds: 60, cancelled: false, elapsed: false }], planSummary: '' },
+    }));
+    assert.ok(schedActiveJson.includes('🧹 取消全部定时'));
+
+    const swarmIdleJson = JSON.stringify(buildSwarmBoardCard({
+      chatState: { conversationId: 'conv-ordinary-1' },
+      config: loadConfig(),
+      keepAliveActive: false,
+      isRunning: false,
+      telemetry: { steps: [], swarm: { workers: [] }, schedules: [], planSummary: '' },
+    }));
+    assert.equal(swarmIdleJson.includes('📊 汇总实时进展'), false);
+
+    const swarmActiveJson = JSON.stringify(buildSwarmBoardCard({
+      chatState: { conversationId: 'conv-ordinary-1' },
+      config: loadConfig(),
+      keepAliveActive: true,
+      isRunning: false,
+      telemetry: { steps: [], swarm: { workers: [] }, schedules: [], planSummary: '' },
+    }));
+    assert.ok(swarmActiveJson.includes('📊 汇总实时进展'));
 
     const scenarioFile = path.join(env.root, 'board-agy-scenario.json');
     const fakeAgyScript = `
@@ -423,7 +475,10 @@ console.log(JSON.stringify({ event: 'result', status: 'SUCCESS', stats: { durati
 
     fs.writeFileSync(
       scenarioFile,
-      JSON.stringify([{ conversationId: 'conv-plan-run', response: '## 实施计划\n1. 调整配置\n2. 运行单测' }]),
+      JSON.stringify([
+        { conversationId: 'conv-plan-run', response: '## 实施计划\n1. 调整配置\n2. 运行单测' },
+        { conversationId: 'conv-grill-run', response: '请问你想优先解决哪个场景？' },
+      ]),
     );
 
     const { client, calls } = createMockFeishuClient();
@@ -446,5 +501,20 @@ console.log(JSON.stringify({ event: 'result', status: 'SUCCESS', stats: { durati
     const finalCardJson = JSON.stringify(calls.cardkitUpdates.at(-1).card);
     assert.ok(finalCardJson.includes('✅ 按计划执行'));
     assert.ok(finalCardJson.includes('🧭 Plan 看板'));
+
+    await runner.enqueueOrExecutePrompt({
+      text: '/grill-me 梳理需求',
+      displayPreview: '/grill-me 梳理需求',
+      chatId: 'oc_board_p2p',
+      openId: 'ou_test_owner',
+      messageId: 'om_user_grill_1',
+      sessionKey: 'oc_board_p2p',
+      config: loadConfig(),
+    });
+
+    await waitUntil(() => calls.cardkitUpdates.length > 1 && activeRuns.size === 0);
+    const grillCardJson = JSON.stringify(calls.cardkitUpdates.at(-1).card);
+    assert.equal(grillCardJson.includes('✅ 按计划执行'), false);
+    assert.ok(grillCardJson.includes('🧭 Plan 看板'));
   });
 });

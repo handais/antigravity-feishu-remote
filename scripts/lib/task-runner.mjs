@@ -424,10 +424,20 @@ export function createTaskRunner({
         const isFailed = isExplicitFailureStatus(result.status) || result.exitCode !== 0;
         const convId = result.conversationId || entry?.conversationId || '';
         const stillRunningBackground = !isFailed && Boolean(convId && hasRunningChildSubagents(convId));
+        const asyncTurnBoard = detectTurnCommandBoard('', result.toolsUsed);
+        const asyncBoardKind =
+          asyncTurnBoard.kind ||
+          (stillRunningBackground ? 'swarm' : '') ||
+          String(sessionPool.getMeta(runKey)?.lastAsyncBoardKind || '');
+        const isScheduleWakeup = asyncBoardKind === 'schedule';
         const errDetail = result.stderr || result.error || result.finishedReason || `exit code ${result.exitCode}`;
         const body = isFailed
           ? (result.response ? `${result.response}\n\n---\n**错误信息：**\n\`\`\`\n${errDetail}\n\`\`\`` : `\`\`\`\n${errDetail}\n\`\`\``)
-          : (result.response || stateEntry.liveText.trim() || '_（后台协作唤醒完成，无附加文本输出）_');
+          : (
+              result.response ||
+              stateEntry.liveText.trim() ||
+              (isScheduleWakeup ? '_（定时任务已触发，无附加文本输出）_' : '_（后台协作唤醒完成，无附加文本输出）_')
+            );
         const elapsedSec = ((Date.now() - stateEntry.startedAt) / 1000).toFixed(1);
         const isParked = sessionPool.has(runKey);
         const footerParts = [`耗时 ${elapsedSec}s`];
@@ -437,11 +447,6 @@ export function createTaskRunner({
         if (isParked) footerParts.push('🟢 后台保活中');
         if (result.conversationId) footerParts.push(`会话 ${result.conversationId.slice(0, 8)}`);
 
-        const asyncTurnBoard = detectTurnCommandBoard('', result.toolsUsed);
-        const asyncBoardKind =
-          asyncTurnBoard.kind ||
-          (stillRunningBackground ? 'swarm' : '') ||
-          String(sessionPool.getMeta(runKey)?.lastAsyncBoardKind || '');
         const buttons = [
           ...(asyncBoardKind === 'swarm' ? [{ label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } }] : []),
           ...(asyncBoardKind === 'schedule' ? [{ label: '⏰ 定时看板', value: { cmd: 'cmd_board', board: 'schedule' } }] : []),
@@ -449,10 +454,12 @@ export function createTaskRunner({
           { label: '⚙️ 控制面板', value: { cmd: 'panel' } },
         ];
         const cardTitle = isFailed
-          ? '❌ 后台协作异常'
-          : stillRunningBackground
-            ? '🔄 后台协作新进展（进行中）'
-            : '✅ 后台协作新进展（已完成）';
+          ? (isScheduleWakeup ? '❌ 定时任务执行异常' : '❌ 后台协作异常')
+          : isScheduleWakeup
+            ? '⏰ 定时任务已触发'
+            : stillRunningBackground
+              ? '🔄 后台协作新进展（进行中）'
+              : '✅ 后台协作新进展（已完成）';
         const cardTemplate = isFailed ? 'red' : stillRunningBackground ? 'wathet' : 'green';
         let sentIds = [];
         if (stateEntry.session) {
@@ -1024,6 +1031,7 @@ export function createTaskRunner({
               { label: '🧭 Plan 看板', value: { cmd: 'cmd_board', board: 'plan' } },
             ]
           : []),
+        ...(turnBoard.kind === 'grill' ? [{ label: '🧭 Plan 看板', value: { cmd: 'cmd_board', board: 'plan' } }] : []),
         ...(turnBoard.kind === 'goal' ? [{ label: '🎯 Goal 看板', value: { cmd: 'cmd_board', board: 'goal' } }] : []),
         ...(turnBoard.kind === 'swarm' ? [{ label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } }] : []),
         ...(turnBoard.kind === 'schedule' ? [{ label: '⏰ 定时看板', value: { cmd: 'cmd_board', board: 'schedule' } }] : []),

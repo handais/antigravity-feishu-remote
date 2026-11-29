@@ -14,6 +14,7 @@ import {
 const env = createTestEnv('feishu-persist-');
 
 const { loadConfig, loadState, saveConfig, saveState } = await import('../scripts/lib/config.mjs');
+const { isAsyncWorkflowPrompt } = await import('../scripts/lib/agy-session-pool.mjs');
 const { createTaskRunner, formatToolStatusMarkdown, resolveStreamingBoardButtons } = await import('../scripts/lib/task-runner.mjs');
 const { handleCardAction } = await import('../scripts/lib/card-actions.mjs');
 const {
@@ -402,6 +403,63 @@ rl.on('close', () => {
       resolveStreamingBoardButtons({ promptText: '/schedule 5m 检查', conversationId: '' }),
       [{ label: '⏰ 看定时任务', value: { cmd: 'cmd_board', board: 'schedule' } }],
     );
+
+    // /goal no longer forces keep-alive process; finished subagent/timer history does not resurrect keep-alive
+    assert.equal(isAsyncWorkflowPrompt('/goal 优化测试'), false);
+    assert.equal(isAsyncWorkflowPrompt('/teamwork 审查'), true);
+    assert.equal(isAsyncWorkflowPrompt('/swarm 检查'), true);
+    assert.equal(isAsyncWorkflowPrompt('/schedule 5m 提醒'), true);
+
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare(`
+      INSERT OR REPLACE INTO conversation_summaries
+      (conversation_id, title, preview, step_count, last_modified_time, status, agent_name, parent_conversation_id, killed, not_fully_idle)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run('root-idle-done', 'Done Root', 'root', 5, nowIso, 'IDLE', '', '', 0, 0);
+    db2.prepare(`
+      INSERT OR REPLACE INTO conversation_summaries
+      (conversation_id, title, preview, step_count, last_modified_time, status, agent_name, parent_conversation_id, killed, not_fully_idle)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run('child-idle-done', 'Done Worker', 'done', 5, nowIso, 'CASCADE_RUN_STATUS_IDLE', 'worker', 'root-idle-done', 0, 0);
+    db2.close();
+
+    const doneTranscriptDir = path.join(cliRoot, 'brain', 'root-idle-done', '.system_generated', 'logs');
+    fs.mkdirSync(doneTranscriptDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(doneTranscriptDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'USER_INPUT',
+          content: '<USER_REQUEST>\n/goal 完成迁移\n</USER_REQUEST>',
+          created_at: new Date(Date.now() - 120_000).toISOString(),
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'swarm', args: { action: 'add', name: 'w1' } },
+            { name: 'schedule', args: { DurationSeconds: 10, Prompt: 'check' } },
+          ],
+          created_at: new Date(Date.now() - 120_000).toISOString(),
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(hasAsyncSessionActivity('root-idle-done'), false);
+
+    // An active unelapsed schedule keeps hasAsyncSessionActivity true
+    fs.writeFileSync(
+      path.join(doneTranscriptDir, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'schedule', args: { DurationSeconds: 300, Prompt: 'pending timer' } }],
+        created_at: new Date().toISOString(),
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(hasAsyncSessionActivity('root-idle-done'), true);
   });
 
   it('guards active asyncTurn from runTurn reuse/eviction, rejects blank conversationId reuse on bound sessions, and enforces per-turn timeout', async () => {

@@ -20,7 +20,7 @@ export function isAsyncWorkflowPrompt(text = '') {
   const normalized = String(text || '')
     .trim()
     .replace(/^\[agy\]\s*/i, '');
-  return /^\/(?:teamwork|swarm|schedule|goal)(?:\s|$)/i.test(normalized);
+  return /^\/(?:teamwork|swarm|schedule)(?:\s|$)/i.test(normalized);
 }
 
 function isChildAlive(child) {
