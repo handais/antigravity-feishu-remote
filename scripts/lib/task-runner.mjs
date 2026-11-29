@@ -41,6 +41,20 @@ export function isPermissionDeniedError(text) {
   return PERMISSION_DENIED_RE.test(String(text || ''));
 }
 
+export function resolveStreamingBoardButtons({ promptText = '', conversationId = '' } = {}) {
+  const promptBoard = detectTurnCommandBoard(promptText, []);
+  if (promptBoard.kind === 'swarm' || Boolean(conversationId && hasRunningChildSubagents(conversationId))) {
+    return [{ label: '🐝 看团队进度', value: { cmd: 'cmd_board', board: 'swarm' } }];
+  }
+  if (promptBoard.kind === 'goal') {
+    return [{ label: '🎯 看目标进度', value: { cmd: 'cmd_board', board: 'goal' } }];
+  }
+  if (promptBoard.kind === 'schedule') {
+    return [{ label: '⏰ 看定时任务', value: { cmd: 'cmd_board', board: 'schedule' } }];
+  }
+  return [];
+}
+
 function extractCommandArgFromToolCall(toolCall) {
   let args = toolCall?.args;
   if (typeof args === 'string') {
@@ -423,8 +437,14 @@ export function createTaskRunner({
         if (isParked) footerParts.push('🟢 后台保活中');
         if (result.conversationId) footerParts.push(`会话 ${result.conversationId.slice(0, 8)}`);
 
+        const asyncTurnBoard = detectTurnCommandBoard('', result.toolsUsed);
+        const asyncBoardKind =
+          asyncTurnBoard.kind ||
+          (stillRunningBackground ? 'swarm' : '') ||
+          String(sessionPool.getMeta(runKey)?.lastAsyncBoardKind || '');
         const buttons = [
-          { label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } },
+          ...(asyncBoardKind === 'swarm' ? [{ label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } }] : []),
+          ...(asyncBoardKind === 'schedule' ? [{ label: '⏰ 定时看板', value: { cmd: 'cmd_board', board: 'schedule' } }] : []),
           ...(isParked ? [{ label: '🔌 释放保活', value: { cmd: 'stop_keepalive' } }] : []),
           { label: '⚙️ 控制面板', value: { cmd: 'panel' } },
         ];
@@ -649,9 +669,10 @@ export function createTaskRunner({
         initialStream: '_正在等待模型响应..._',
         footer: '点下方按钮或发送 /stop 可中止',
         stopButton: true,
-        extraButtons: usePersistent
-          ? [{ label: '🐝 看团队进度', value: { cmd: 'cmd_board', board: 'swarm' } }]
-          : [],
+        extraButtons: resolveStreamingBoardButtons({
+          promptText: text,
+          conversationId: chatState.conversationId,
+        }),
       });
       if (threadRootId && streamSession.replyMessageId) {
         recordCardThread(streamSession.replyMessageId, {
@@ -1039,28 +1060,44 @@ export function createTaskRunner({
         (usedAsyncTools || (isAsyncWorkflowPrompt(text) && hasRunningChildSubagents(finalConvId))),
       );
 
-      if (messageId && isWaitingOnBackground) {
-        const prevMeta = sessionPool.getMeta(runKey);
-        if (prevMeta?.pendingUserMessageId && prevMeta?.pendingReactionId && prevMeta.pendingUserMessageId !== messageId) {
-          void removeMessageReaction(client, {
-            messageId: prevMeta.pendingUserMessageId,
-            reactionId: prevMeta.pendingReactionId,
-          });
-        }
-        // Record pendingUserMessageId before asyncCard finish() resolves so fast async wakeups can still swap Typing -> DONE
-        sessionPool.updateMeta(runKey, {
-          pendingUserMessageId: messageId,
-          pendingReactionId: '',
-        });
-        const typingReactionId = await addMessageReaction(client, {
-          messageId,
-          emojiType: 'Typing',
-        });
-        if (typingReactionId && sessionPool.getMeta(runKey)?.pendingUserMessageId === messageId) {
+      if (isWaitingOnBackground) {
+        const usedSubagentTools = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) =>
+          ['send_message', 'invoke_subagent', 'swarm', 'run_workflow', 'manage_subagents'].includes(String(t || '').toLowerCase()),
+        );
+        const usedScheduleTools = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) =>
+          ['schedule', 'manage_task'].includes(String(t || '').toLowerCase()),
+        );
+        const lastAsyncBoardKind =
+          turnBoard.kind === 'swarm' || usedSubagentTools || hasRunningChildSubagents(finalConvId)
+            ? 'swarm'
+            : turnBoard.kind === 'schedule' || usedScheduleTools
+              ? 'schedule'
+              : '';
+        sessionPool.updateMeta(runKey, { lastAsyncBoardKind });
+
+        if (messageId) {
+          const prevMeta = sessionPool.getMeta(runKey);
+          if (prevMeta?.pendingUserMessageId && prevMeta?.pendingReactionId && prevMeta.pendingUserMessageId !== messageId) {
+            void removeMessageReaction(client, {
+              messageId: prevMeta.pendingUserMessageId,
+              reactionId: prevMeta.pendingReactionId,
+            });
+          }
+          // Record pendingUserMessageId before asyncCard finish() resolves so fast async wakeups can still swap Typing -> DONE
           sessionPool.updateMeta(runKey, {
             pendingUserMessageId: messageId,
-            pendingReactionId: typingReactionId,
+            pendingReactionId: '',
           });
+          const typingReactionId = await addMessageReaction(client, {
+            messageId,
+            emojiType: 'Typing',
+          });
+          if (typingReactionId && sessionPool.getMeta(runKey)?.pendingUserMessageId === messageId) {
+            sessionPool.updateMeta(runKey, {
+              pendingUserMessageId: messageId,
+              pendingReactionId: typingReactionId,
+            });
+          }
         }
       }
 

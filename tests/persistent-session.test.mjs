@@ -14,7 +14,7 @@ import {
 const env = createTestEnv('feishu-persist-');
 
 const { loadConfig, loadState, saveConfig, saveState } = await import('../scripts/lib/config.mjs');
-const { createTaskRunner, formatToolStatusMarkdown } = await import('../scripts/lib/task-runner.mjs');
+const { createTaskRunner, formatToolStatusMarkdown, resolveStreamingBoardButtons } = await import('../scripts/lib/task-runner.mjs');
 const { handleCardAction } = await import('../scripts/lib/card-actions.mjs');
 const {
   buildSwarmBoardCard,
@@ -290,6 +290,10 @@ rl.on('close', () => {
     const pids = fs.readFileSync(pidLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
     assert.equal(pids.length, 2);
     assert.equal(pids[0], pids[1], 'Turn 2 must reuse the exact same persistent agy PID');
+    assert.ok(calls.cardkitCreates.length >= 3);
+    const turn2InitialJson = JSON.stringify(calls.cardkitCreates[2].card);
+    assert.ok(turn2InitialJson.includes('🛑 立即中止'));
+    assert.equal(turn2InitialJson.includes('🐝 看团队进度'), false, 'Ordinary Turn 2 must not show swarm button just because session is parked');
 
     // 4. stop_keepalive card action releases the parked process and updates Swarm board
     const ctx = createBridgeContext({ client, runner });
@@ -376,6 +380,28 @@ rl.on('close', () => {
       ],
     });
     assert.ok(statusMd.includes("`Message=Approved 'prompt': hello`"));
+
+    // Context-aware streaming board buttons
+    assert.deepEqual(
+      resolveStreamingBoardButtons({ promptText: '今天插件数据怎么样？', conversationId: '' }),
+      [],
+    );
+    assert.deepEqual(
+      resolveStreamingBoardButtons({ promptText: '/teamwork 审查项目', conversationId: '' }),
+      [{ label: '🐝 看团队进度', value: { cmd: 'cmd_board', board: 'swarm' } }],
+    );
+    assert.deepEqual(
+      resolveStreamingBoardButtons({ promptText: '普通问题', conversationId: 'root-892e' }),
+      [{ label: '🐝 看团队进度', value: { cmd: 'cmd_board', board: 'swarm' } }],
+    );
+    assert.deepEqual(
+      resolveStreamingBoardButtons({ promptText: '/goal 通宵优化', conversationId: '' }),
+      [{ label: '🎯 看目标进度', value: { cmd: 'cmd_board', board: 'goal' } }],
+    );
+    assert.deepEqual(
+      resolveStreamingBoardButtons({ promptText: '/schedule 5m 检查', conversationId: '' }),
+      [{ label: '⏰ 看定时任务', value: { cmd: 'cmd_board', board: 'schedule' } }],
+    );
   });
 
   it('guards active asyncTurn from runTurn reuse/eviction, rejects blank conversationId reuse on bound sessions, and enforces per-turn timeout', async () => {
