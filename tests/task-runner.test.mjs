@@ -18,7 +18,7 @@ let scenarioFile;
 let invocationLogFile;
 
 const { loadState, saveState } = await import('../scripts/lib/config.mjs');
-const { createTaskRunner, inspectTranscriptLastTurnError } = await import('../scripts/lib/task-runner.mjs');
+const { createTaskRunner, inspectTranscriptLastTurnError, isConversationNotFoundError } = await import('../scripts/lib/task-runner.mjs');
 const { handleCardAction } = await import('../scripts/lib/card-actions.mjs');
 
 function waitUntil(predicate, timeoutMs = 5000) {
@@ -576,5 +576,79 @@ if (typeof step.exitCode === 'number') {
       'utf8',
     );
     assert.equal(inspectTranscriptLastTurnError(recoveredConvId), null);
+  });
+
+  it('auto-recovers from stale conversation not found error (agy 1.5.20+) by resetting conversationId and retrying', async () => {
+    assert.equal(
+      isConversationNotFoundError({ status: 'ERROR', exitCode: 1, stderr: 'Error: conversation "conv-old" not found' }, 'conv-old'),
+      true,
+    );
+    assert.equal(
+      isConversationNotFoundError({ status: 'ERROR', exitCode: 1, stderr: 'trajectory not found' }, 'conv-old'),
+      true,
+    );
+    assert.equal(
+      isConversationNotFoundError({ status: 'ERROR', exitCode: 1, stderr: 'conversation "conv-old" not found' }, ''),
+      false,
+    );
+    assert.equal(
+      isConversationNotFoundError({ status: 'SUCCESS', exitCode: 0, stderr: '' }, 'conv-old'),
+      false,
+    );
+
+    saveState({
+      chats: {
+        oc_stale_conv: {
+          conversationId: 'conv-deleted-old',
+          cwd: env.workDir,
+          mode: 'auto',
+          model: '',
+          effort: '',
+          recentConversations: [],
+          pendingHandoff: null,
+          originDesktopSession: null,
+          lastTurnArtifacts: null,
+          fullExpiresAt: 0,
+          fullRevertMode: 'auto',
+          lastActiveAt: Date.now(),
+        },
+      },
+      lastP2pChatByOpenId: {},
+    });
+
+    fs.writeFileSync(scenarioFile, JSON.stringify([
+      { type: 'error', stderr: 'Error: conversation "conv-deleted-old" not found', exitCode: 1 },
+      { type: 'success', conversationId: 'conv-fresh-new', response: '已自动重置并完成' },
+    ]));
+    fs.writeFileSync(invocationLogFile, '', 'utf8');
+
+    const { client, calls } = createMockFeishuClient();
+    const runner = createTaskRunner({
+      client,
+      activeRuns: new Map(),
+      chatQueues: new Map(),
+      lastTaskByChat: new Map(),
+    });
+
+    await runner.executePrompt({
+      text: '继续处理任务',
+      chatId: 'oc_stale_conv',
+      openId: 'ou_test_owner',
+      messageId: 'om_stale_1',
+      config,
+    });
+
+    const logs = fs.readFileSync(invocationLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(logs.length, 2);
+    assert.equal(logs[0].convArg, 'conv-deleted-old');
+    assert.equal(logs[1].convArg, '');
+
+    assert.equal(loadState().chats.oc_stale_conv.conversationId, 'conv-fresh-new');
+    const finalCardJson = JSON.stringify(calls.cardkitUpdates[0].card);
+    assert.ok(finalCardJson.includes('已自动重置并完成'));
+    assert.ok(finalCardJson.includes('已自动重置失效会话'));
   });
 });

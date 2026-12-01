@@ -312,6 +312,15 @@ export function isTransientStartupRace(result) {
   return /failed to start conversation|initialized by another opener|empty conversation id/i.test(text);
 }
 
+export function isConversationNotFoundError(result, requestedConversationId = '') {
+  if (!requestedConversationId) return false;
+  if (!result || result.aborted || (!isExplicitFailureStatus(result.status) && result.exitCode === 0)) {
+    return false;
+  }
+  const text = `${result.stderr || ''}\n${result.error || ''}\n${result.finishedReason || ''}\n${result.response || ''}`;
+  return /conversation\s+["'`]?[^\s"'`]+["'`]?\s+not found|trajectory\s+not\s+found|unknown\s+conversation/i.test(text);
+}
+
 function getMaxConcurrent(config) {
   const n = Number(config?.agy?.maxConcurrentRuns || 4);
   if (!Number.isFinite(n) || n < 1) return 4;
@@ -815,13 +824,16 @@ export function createTaskRunner({
         ? config
         : { ...config, agy: { ...(config?.agy || {}), timeoutSeconds: effectiveTimeoutSeconds } };
 
+      let effectiveConversationId = chatState.conversationId || '';
+      let staleConversationReset = false;
+
       const executeAttempt = (effortValue) => {
         if (usePersistent) {
           return sessionPool.runTurn({
             runKey,
             prompt: promptToRun,
             cwd: chatState.cwd,
-            conversationId: chatState.conversationId,
+            conversationId: effectiveConversationId,
             mode: turnOverrides.effectiveMode,
             model: chatState.model,
             effort: effortValue,
@@ -843,7 +855,7 @@ export function createTaskRunner({
         return runAgyTurn({
           prompt: promptToRun,
           cwd: chatState.cwd,
-          conversationId: chatState.conversationId,
+          conversationId: effectiveConversationId,
           mode: turnOverrides.effectiveMode,
           model: chatState.model,
           effort: effortValue,
@@ -855,7 +867,30 @@ export function createTaskRunner({
       };
 
       let result = await executeAttempt(actualEffort);
-      const attemptErrText = `${result.stderr || ''}\n${result.finishedReason || ''}\n${result.response || ''}`;
+      if (isConversationNotFoundError(result, effectiveConversationId) && !controller.signal.aborted) {
+        const staleId = effectiveConversationId;
+        staleConversationReset = true;
+        effectiveConversationId = '';
+        chatState.conversationId = '';
+        chatState.persistentSession = false;
+        sessionPool.release(runKey);
+        updateState((freshState) => {
+          const target = getOrCreateChatState(freshState, runKey, config);
+          if (target.conversationId === staleId) {
+            target.conversationId = '';
+          }
+          target.persistentSession = false;
+        });
+        liveText = '';
+        lastTextStepIndex = null;
+        toolEntries.length = 0;
+        modifiedFilesSet.clear();
+        streamSession.updateStream(`_原会话 \`${staleId.slice(0, 8)}\` 已失效或被清理，已自动新开会话继续执行..._`);
+        refreshStatus();
+        result = await executeAttempt(actualEffort);
+      }
+
+      const attemptErrText = `${result.stderr || ''}\n${result.error || ''}\n${result.finishedReason || ''}\n${result.response || ''}`;
       if (
         actualEffort &&
         !result.aborted &&
@@ -956,6 +991,9 @@ export function createTaskRunner({
         footerParts.push(`强度 ${actualEffort}`);
       } else if (effortFallbackUsed) {
         footerParts.push('强度 default(不支持已自动回退)');
+      }
+      if (staleConversationReset) {
+        footerParts.push('已自动重置失效会话');
       }
       if (isParkedAlive && !result.aborted) {
         footerParts.push('🟢 后台保活中');
