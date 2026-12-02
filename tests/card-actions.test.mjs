@@ -29,7 +29,7 @@ const {
 const { isSensitiveFilePath } = await import('../scripts/lib/actions/artifacts.mjs');
 const { buildHandoffCard, readMobileSession, writeHandoffSnapshot } = await import('../scripts/lib/mobile-handoff.mjs');
 const { maintainRuntimeStorage } = await import('../scripts/lib/media.mjs');
-const { createBackupSnapshot, getBackupsDir, runPreflightCheckAsync } = await import('../scripts/lib/self-ops.mjs');
+const { createBackupSnapshot, getBackupsDir, getPendingRestartPath, runPreflightCheckAsync } = await import('../scripts/lib/self-ops.mjs');
 const { handleBotMenuEvent, handleCardAction } = await import('../scripts/lib/card-actions.mjs');
 
 describe('card-actions & bot-menu across all 5 action submodules', () => {
@@ -354,6 +354,9 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     assert.equal(calls.sentCards.length, 1);
     assert.equal(calls.sentCards[0].receiveId, 'oc_topic_grp_1');
     assert.equal(calls.sentCards[0].receiveIdType, 'chat_id');
+    assert.equal(calls.sentCards[0].card.header.title.content, '桌面端分析任务');
+    assert.equal(calls.sentCards[0].card.config?.summary?.content, '桌面端分析任务');
+    assert.equal(newTopicRes.card?.data?.config?.summary, undefined);
     const rootMsgId = calls.sentCards[0].messageId;
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(calls.repliedCards.some((r) => r.parentMessageId === rootMsgId && r.replyInThread === true));
@@ -427,10 +430,12 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     const sysCard = sysRes.card?.data;
     assert.equal(sysCard.header.title.content, '🛠️ 设置');
     const sysJson = JSON.stringify(sysCard);
-    for (const cmdName of ['guard_toggle', 'notify_menu', 'timeout_menu', 'scopes', 'safe_restart', 'ops', 'panel']) {
+    for (const cmdName of ['guard_toggle', 'notify_menu', 'timeout_menu', 'scopes', 'update_check', 'safe_restart', 'ops', 'panel']) {
       assert.ok(sysJson.includes(`"cmd":"${cmdName}"`), `Missing ${cmdName} in system settings card`);
     }
+    assert.equal(sysJson.includes('"cmd":"reset_frequent_actions"'), false, 'reset_frequent_actions button must be removed');
     assert.ok(sysJson.includes('单轮超时'));
+    assert.ok(sysJson.includes('插件版本'));
 
     const toggleFromSys = await handleCardAction(
       ctx,
@@ -579,17 +584,13 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     const staleScore = computePanelActionScore({ count: 2, lastUsedAt: now - 30 * 86_400_000 }, now);
     assert.ok(recentScore > staleScore, `Expected recentScore (${recentScore}) > staleScore (${staleScore})`);
 
-    // 5. Reset clears usage and hides section again
-    const resetRes = await handleCardAction(
+    // 5. Removed reset_frequent_actions command does not clear usage anymore
+    const removedRes = await handleCardAction(
       ctx,
       makeEvent({ cmd: 'reset_frequent_actions', inplace: true }, 'ou_test_owner', 'oc_freq_p2p'),
     );
-    assert.equal(resetRes.toast.type, 'success');
-    assert.equal(resetRes.card?.data?.header?.title?.content, '🛠️ 设置');
-    assert.deepEqual(loadState().panelActionUsage, {});
-
-    const afterResetRes = await handleCardAction(ctx, makeEvent({ cmd: 'panel', inplace: true }, 'ou_test_owner', 'oc_freq_p2p'));
-    assert.equal(JSON.stringify(afterResetRes.card?.data).includes('常用操作'), false);
+    assert.equal(removedRes.card, undefined);
+    assert.ok(Object.keys(loadState().panelActionUsage).length >= 4);
   });
 
   it('deduplicates symlinked quick directories and matches pin/unpin across realpath aliases', async (t) => {
@@ -1327,5 +1328,79 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     assert.equal(badRes.toast?.type, 'error');
     assert.equal(loadConfig().agy.timeoutSeconds, 7200);
     assert.equal(loadState().chats[chatId]?.timeoutSeconds, undefined);
+  });
+
+  it('handles update_check and update_exec actions with busy guard and safe restart handoff', async () => {
+    const { client } = createMockFeishuClient();
+    const restartCalls = [];
+    const activeRuns = new Map();
+    const ctx = {
+      ...createBridgeContext({ client, activeRuns }),
+      checkPluginUpdate: async () => ({
+        installType: 'git',
+        branch: 'main',
+        upstreamRef: 'origin/main',
+        localVersion: '1.1.0',
+        localCommit: '926cd10',
+        remoteVersion: '1.2.0',
+        remoteCommit: 'abc9999',
+        aheadCount: 0,
+        behindCount: 2,
+        hasUpdate: true,
+        hasNewCommits: true,
+        hasNewRelease: false,
+        canAutoUpdate: true,
+        incomingCommits: [{ hash: 'abc9999', subject: 'feat: self check update', date: '2026-12-02' }],
+      }),
+      performPluginUpdate: async () => ({
+        ok: true,
+        updated: true,
+        alreadyUpToDate: false,
+        previousVersion: '1.1.0',
+        previousCommit: '926cd10',
+        newVersion: '1.2.0',
+        newCommit: 'abc9999',
+        depsInstalled: false,
+        snapshot: { id: 'snap-test-update' },
+        preflight: { ok: true, checkedFiles: ['scripts/bridge-daemon.mjs'] },
+      }),
+      scheduleSelfRestart: (opts) => {
+        restartCalls.push(opts);
+      },
+    };
+
+    const checkRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'update_check', inplace: true }, 'ou_test_owner', 'oc_update_1'),
+    );
+    assert.equal(checkRes.card?.data?.header?.title?.content, '⬆️ 发现插件更新');
+    assert.ok(JSON.stringify(checkRes.card?.data || {}).includes('"cmd":"update_exec"'));
+
+    // Busy guard blocks update_exec cleanly
+    activeRuns.set('oc_other', { abortController: new AbortController() });
+    const busyRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'update_exec', inplace: true }, 'ou_test_owner', 'oc_update_1'),
+    );
+    assert.equal(busyRes.toast?.type, 'warning');
+    assert.equal(restartCalls.length, 0);
+    activeRuns.clear();
+
+    // Clean update writes pending restart notice and schedules self restart
+    const execRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'update_exec', inplace: true }, 'ou_test_owner', 'oc_update_1'),
+    );
+    assert.equal(execRes.toast?.type, 'success');
+    assert.equal(execRes.card?.data?.header?.title?.content, '⬆️ 插件已更新，正在重启...');
+    assert.equal(restartCalls.length, 1);
+
+    const noticeRaw = fs.readFileSync(getPendingRestartPath(), 'utf8');
+    const notice = JSON.parse(noticeRaw);
+    assert.equal(notice.action, 'update');
+    assert.equal(notice.snapshotId, 'snap-test-update');
+    assert.equal(notice.previousVersion, '1.1.0');
+    assert.equal(notice.newVersion, '1.2.0');
+    fs.rmSync(getPendingRestartPath(), { force: true });
   });
 });

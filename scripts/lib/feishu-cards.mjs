@@ -219,7 +219,7 @@ function buildButtonRowElement(row) {
   };
 }
 
-export function buildCard({ title, template = 'blue', markdown = '', footer = '', buttonRows = [] }) {
+export function buildCard({ title, template = 'blue', markdown = '', footer = '', buttonRows = [], summary = '' }) {
   const elements = [
     {
       tag: 'markdown',
@@ -240,12 +240,16 @@ export function buildCard({ title, template = 'blue', markdown = '', footer = ''
     });
   }
 
+  const summaryText = String(summary || '').trim();
+  const cardConfig = {
+    wide_screen_mode: true,
+    update_multi: true,
+    ...(summaryText ? { summary: { content: summaryText } } : {}),
+  };
+
   return {
     schema: '2.0',
-    config: {
-      wide_screen_mode: true,
-      update_multi: true,
-    },
+    config: cardConfig,
     header: {
       template,
       title: {
@@ -872,7 +876,13 @@ export function buildNewSessionCard({ chatState, config, threadRootId = '' } = {
   });
 }
 
-export function buildSystemSettingsCard({ config, chatState = null, isRunning = false, uptimeText = '' } = {}) {
+export function buildSystemSettingsCard({
+  config,
+  chatState = null,
+  isRunning = false,
+  uptimeText = '',
+  pluginVersion = '',
+} = {}) {
   const guardEnabled = resolveRiskyApprovalEnabled(config);
   const timeoutSec = Math.max(15, Math.min(160, Number(config?.security?.approvalTimeoutSeconds || 120)));
   const notifyMode = resolveStopNotifyMode(config);
@@ -891,7 +901,8 @@ export function buildSystemSettingsCard({ config, chatState = null, isRunning = 
     `- **单轮超时**：\`${timeoutInfo.effectiveLabel}\`${timeoutInfo.hasOverride ? `（本会话覆盖；全局 \`${timeoutInfo.globalLabel}\`）` : '（全局默认）'}`,
     `- **默认接管话题群**：\`${defaultTopic || '自动记忆最近活跃话题群'}\``,
     `- **任务状态**：${isRunning ? '⏳ 有任务运行中' : '🟢 空闲'}${uptimeText ? ` · 守护进程在线 \`${uptimeText}\`` : ''}`,
-  ];
+    pluginVersion ? `- **插件版本**：\`${pluginVersion}\`` : '',
+  ].filter(Boolean);
 
   return buildSectionedCard({
     title: '🛠️ 设置',
@@ -916,20 +927,20 @@ export function buildSystemSettingsCard({ config, chatState = null, isRunning = 
         title: '⚙️ 运维与控制',
         divider: true,
         rows: [[
+          { label: '⬆️ 检查更新', value: { cmd: 'update_check', inplace: true } },
           { label: '♻️ 安全重启', value: { cmd: 'safe_restart', inplace: true } },
           { label: '⏪ 快照与回滚', value: { cmd: 'ops', inplace: true } },
-          { label: '🧹 重置常用', value: { cmd: 'reset_frequent_actions', inplace: true } },
           { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } },
         ]],
       },
     ],
-    footer: '可在话题群发 /topic set 绑定默认群 · /guard on|off 切换审批 · /timeout <时长> 调超时',
+    footer: '可在话题群发 /topic set 绑定默认群 · /guard on|off 切换审批 · /timeout <时长> · /update 检查更新',
   });
 }
 
 export function buildPanelHelpCard() {
   const markdown = [
-    '- `⭐ 常用操作`：自动按点击频次与最近使用动态置顶前 4 个高频按钮（含系统二级页快捷入口），可在「🛠️ 设置 → 🧹 重置常用」清空',
+    '- `⭐ 常用操作`：自动按点击频次与最近使用动态置顶前 4 个高频按钮（含系统二级页快捷入口）',
     '',
     '**💬 会话与跨端**',
     '- `🆕 新对话`：清空当前上下文，下条消息开启全新会话',
@@ -947,7 +958,7 @@ export function buildPanelHelpCard() {
     '- `🤖 自动` / `📖 只读`：智能平衡自动执行，或只分析规划不改任何文件',
     '- `⚡ 30m全权` / `⚡ 常驻全权`：放开 Shell / MCP 执行权限（30m全权到期后自动降权）',
     '- `🧠 模型` / `🎛️ 强度`：切换当前会话使用的模型与推理深度',
-    '- `🛠️ 设置`：集中管理高危命令审批、桌面完成提醒、单轮超时、应用权限自检、安全重启与快照回滚',
+    '- `🛠️ 设置`：集中管理高危命令审批、桌面完成提醒、单轮超时、应用权限自检、检查更新、安全重启与快照回滚',
     '- `🔄 刷新`：立即同步最新运行状态、目录与队列计数',
   ].join('\n');
 
@@ -1464,6 +1475,136 @@ export function buildOpsCard({
     markdown: lines.join('\n'),
     buttonRows: row2.length > 0 ? [row1, ...chunkButtons(row2, 2)] : [row1],
     footer: '每次启动自动存档已知可用快照 · 安全重启前自动执行语法与导入预检',
+  });
+}
+
+/**
+ * Build the plugin update inspection & safe self-upgrade Feishu card.
+ */
+export function buildPluginUpdateCard({
+  updateInfo = null,
+  isRunning = false,
+  updateResult = null,
+  error = '',
+} = {}) {
+  const info = updateInfo || {};
+  const localVer = info.localVersion ? `v${info.localVersion}` : '未知';
+  const localCommit = info.localCommit ? ` (${info.localCommit})` : '';
+  const installDesc = info.installType === 'git'
+    ? `Git 仓库（分支 \`${info.branch || '-'}\`，跟踪 \`${info.upstreamRef || '未配置'}\`）`
+    : '非 Git 安装（压缩包 / 静态目录）';
+
+  const lines = [
+    `- **当前版本**：\`${localVer}${localCommit}\``,
+    `- **安装方式**：${installDesc}`,
+  ];
+
+  if (info.latestRelease) {
+    const pubDate = info.latestRelease.publishedAt ? ` · ${String(info.latestRelease.publishedAt).slice(0, 10)}` : '';
+    const relTag = sanitizeForFeishuMarkdown(info.latestRelease.tagName || '');
+    lines.push(
+      `- **最新 Release**：\`${relTag}\`${pubDate}${info.hasNewRelease ? '（🆕 有新版发布）' : '（✅ 已对齐）'}`,
+    );
+  } else if (info.releaseError) {
+    lines.push(`- **最新 Release**：⚠️ 查询失败（\`${sanitizeForFeishuMarkdown(info.releaseError)}\`）`);
+  } else {
+    lines.push('- **最新 Release**：暂未查询到正式 Release（以远端分支提交为准）');
+  }
+
+  if (info.installType === 'git') {
+    if (info.gitFetchError) {
+      lines.push(`- **远端同步**：⚠️ \`git fetch\` 失败（\`${sanitizeForFeishuMarkdown(info.gitFetchError)}\`）`);
+    } else if (!info.upstreamRef) {
+      lines.push('- **远端提交**：⚠️ 未检测到上游跟踪分支（`origin/main`）');
+    } else {
+      const remoteTag = info.remoteVersion ? `v${info.remoteVersion}` : '';
+      const remoteRefDesc = [remoteTag, info.remoteCommit].filter(Boolean).join(' · ');
+      if (info.behindCount > 0) {
+        lines.push(`- **远端提交**：🆕 领先本地 **${info.behindCount}** 个提交${remoteRefDesc ? `（\`${remoteRefDesc}\`）` : ''}`);
+      } else {
+        lines.push(`- **远端提交**：✅ 已同步最新${remoteRefDesc ? `（\`${remoteRefDesc}\`）` : ''}`);
+      }
+      if (info.aheadCount > 0) {
+        lines.push(`- **本地提交**：⚠️ 存在 **${info.aheadCount}** 个未推送本地提交`);
+      }
+    }
+    if (info.isDirty) {
+      const sample = (info.dirtyFiles || []).slice(0, 4).map((f) => `\`${f}\``).join('、');
+      lines.push(`- **工作区状态**：⚠️ 有未提交本地改动${sample ? `（${sample}）` : ''}`);
+    }
+  }
+
+  if (Array.isArray(info.incomingCommits) && info.incomingCommits.length > 0) {
+    lines.push('', `**待更新提交（最近 ${Math.min(6, info.incomingCommits.length)} 条）：**`);
+    for (const c of info.incomingCommits.slice(0, 6)) {
+      const subj = sanitizeForFeishuMarkdown(String(c.subject || '').slice(0, 80));
+      lines.push(`- \`${c.hash}\` ${subj}${c.date ? ` (${c.date})` : ''}`);
+    }
+    if (info.behindCount > 6) {
+      lines.push(`- _…共 ${info.behindCount} 个新提交_`);
+    }
+  }
+
+  if (info.hasNewRelease && info.latestRelease?.bodySummary) {
+    lines.push('', '**Release 说明摘要：**', sanitizeForFeishuMarkdown(info.latestRelease.bodySummary));
+  }
+
+  if (error) {
+    lines.push('', `❌ **操作失败**：${sanitizeForFeishuMarkdown(String(error))}`);
+  } else if (updateResult && !updateResult.ok && updateResult.error) {
+    lines.push('', `❌ **升级未完成**：${sanitizeForFeishuMarkdown(String(updateResult.error))}`);
+  } else if (info.hasUpdate && !info.canAutoUpdate && info.autoUpdateBlockedReason) {
+    lines.push(
+      '',
+      `⚠️ **暂不能一键自动升级**：${sanitizeForFeishuMarkdown(info.autoUpdateBlockedReason)}`,
+      info.installType === 'git'
+        ? '- 如需手动升级，请在本机插件目录执行：`git pull --ff-only && node scripts/cli.mjs safe-restart`'
+        : `- 请前往仓库发布页下载最新版：${info.repoUrl || 'https://github.com/handais/antigravity-feishu-remote'}/releases`,
+    );
+  } else if (info.hasUpdate && info.canAutoUpdate) {
+    lines.push(
+      '',
+      isRunning
+        ? '⏳ **当前有任务运行或排队中**：请等待任务结束或中止后再点击「🚀 一键安全升级」。'
+        : '🛡️ **安全升级流程**：自动备份快照 → `git merge --ff-only` → 必要时安装依赖 → 语法与导入预检（失败自动回滚）→ 安全重启。',
+    );
+  } else if (!info.gitFetchError && !info.releaseError) {
+    lines.push('', '✅ **当前已是最新版本，无需升级。**');
+  }
+
+  const canUpgradeNow = Boolean(info.hasUpdate && info.canAutoUpdate);
+  const buttonRows = canUpgradeNow
+    ? [[
+        { label: '🚀 一键安全升级', type: 'primary', value: { cmd: 'update_exec', inplace: true } },
+        { label: '🔄 重新检查', value: { cmd: 'update_check', inplace: true } },
+        { label: '🛠️ 返回设置', value: { cmd: 'system_menu', inplace: true } },
+        { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } },
+      ]]
+    : [[
+        { label: '🔄 重新检查', value: { cmd: 'update_check', inplace: true } },
+        { label: '⏪ 快照与回滚', value: { cmd: 'ops', inplace: true } },
+        { label: '🛠️ 返回设置', value: { cmd: 'system_menu', inplace: true } },
+        { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } },
+      ]];
+
+  const template = error || (updateResult && !updateResult.ok)
+    ? 'red'
+    : info.hasUpdate
+      ? (canUpgradeNow ? 'wathet' : 'orange')
+      : 'green';
+
+  const title = error || (updateResult && !updateResult.ok)
+    ? '❌ 插件更新失败'
+    : info.hasUpdate
+      ? '⬆️ 发现插件更新'
+      : '✅ 插件已是最新版本';
+
+  return buildCard({
+    title,
+    template,
+    markdown: lines.join('\n'),
+    buttonRows,
+    footer: '支持 /update 指令随时检查 · 升级前自动存档快照并在失败时自动回滚',
   });
 }
 

@@ -25,6 +25,7 @@ import {
   buildGitStatusCard,
   buildNewSessionCard,
   buildNotifyCard,
+  buildPluginUpdateCard,
   buildQueueListCard,
   buildScopesCard,
   buildTasksCard,
@@ -57,6 +58,7 @@ import {
   scheduleDaemonSelfRestart,
   writePendingRestartNotice,
 } from './self-ops.mjs';
+import { checkPluginUpdateAsync } from './plugin-update.mjs';
 import {
   buildCurrentOpsCard,
   buildModelsCard,
@@ -260,6 +262,25 @@ export async function handleSlashCommand(
       messageId,
       card: buildCurrentOpsCard({ bootCodeHash, isRunning: anyBusy() }),
     });
+    return true;
+  }
+
+  if (cmd === '/update') {
+    try {
+      const checkFn = typeof ctx?.checkPluginUpdate === 'function'
+        ? ctx.checkPluginUpdate
+        : checkPluginUpdateAsync;
+      const updateInfo = await checkFn({ config });
+      await replyCard(client, {
+        messageId,
+        card: buildPluginUpdateCard({ updateInfo, isRunning: anyBusy() }),
+      });
+    } catch (err) {
+      await replyCard(client, {
+        messageId,
+        card: buildPluginUpdateCard({ updateInfo: null, isRunning: anyBusy(), error: err?.message || String(err) }),
+      });
+    }
     return true;
   }
 

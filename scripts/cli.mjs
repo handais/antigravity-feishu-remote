@@ -57,6 +57,10 @@ import {
   restoreBackupSnapshot,
   runPreflightCheck,
 } from './lib/self-ops.mjs';
+import {
+  checkPluginUpdateAsync,
+  performSafePluginUpdateAsync,
+} from './lib/plugin-update.mjs';
 import { expandHomePath } from './lib/io-utils.mjs';
 
 function parseArgs(argv) {
@@ -529,6 +533,39 @@ function cmdRollback(positionals) {
   }, null, 2));
 }
 
+async function cmdCheckUpdate() {
+  const config = loadConfig();
+  const updateInfo = await checkPluginUpdateAsync({ config });
+  console.log(JSON.stringify({ ok: true, ...updateInfo }, null, 2));
+}
+
+async function cmdUpdate(flags) {
+  const config = loadConfig();
+  if (flags.check) {
+    const updateInfo = await checkPluginUpdateAsync({ config });
+    console.log(JSON.stringify({ ok: true, checkOnly: true, ...updateInfo }, null, 2));
+    return;
+  }
+  const res = await performSafePluginUpdateAsync({ config });
+  if (!res.ok) {
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(1);
+  }
+  let restarted = null;
+  if (res.updated && !flags['no-restart']) {
+    const statusBefore = getDaemonStatus();
+    if (statusBefore.running) {
+      restarted = restartDaemon();
+    }
+  }
+  console.log(JSON.stringify({
+    ...res,
+    restarted: Boolean(restarted),
+    ...(restarted ? { restart: restarted } : {}),
+    status: getDaemonStatus(),
+  }, null, 2));
+}
+
 async function cmdSendFile(positionals, flags) {
   const rawPath = (typeof flags.file === 'string' && flags.file.trim()) || positionals[1] || '';
   if (!rawPath) {
@@ -778,6 +815,8 @@ Commands:
   snapshot      Create a backup snapshot after passing preflight check
   backups       List saved rollback snapshots and current plugin hash
   rollback      Restore a backup snapshot ([id|hash]) and restart if running
+  check-update  Check GitHub Releases & origin commits for plugin updates
+  update        Safely backup, fast-forward pull, preflight-check, and restart (--check|--no-restart)
   status        Show daemon status and masked configuration
   logs          Print recent daemon stdout/stderr logs (--lines N)
   test-send     Send a test card to the bound Feishu user (--panel|--dirs)
@@ -799,7 +838,7 @@ async function main() {
   const sub = positionals[0] || 'help';
 
   const isBridgeChild = process.env.FEISHU_REMOTE_BRIDGE_CHILD === '1' && !flags.force;
-  if (isBridgeChild && ['stop', 'restart', 'safe-restart', 'rollback'].includes(sub)) {
+  if (isBridgeChild && ['stop', 'restart', 'safe-restart', 'rollback', 'update'].includes(sub)) {
     console.error(JSON.stringify({
       ok: false,
       blocked: true,
@@ -850,6 +889,14 @@ async function main() {
   }
   if (sub === 'rollback') {
     cmdRollback(positionals);
+    return;
+  }
+  if (sub === 'check-update') {
+    await cmdCheckUpdate();
+    return;
+  }
+  if (sub === 'update') {
+    await cmdUpdate(flags);
     return;
   }
   if (sub === 'status') {

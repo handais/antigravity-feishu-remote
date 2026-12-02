@@ -10,6 +10,7 @@ import {
 } from '../feishu-api.mjs';
 import { buildGoalBoardCard } from '../command-boards.mjs';
 import { collectTurnDiffAsync, formatUptime, toastCardResponse } from '../bridge-helpers.mjs';
+import { getLocalPluginVersionLabel } from '../plugin-update.mjs';
 import {
   buildApprovalCard,
   readApprovalRequest,
@@ -288,6 +289,7 @@ export async function handleArtifactAction(actionCtx) {
               chatState: actionCtx.chatState,
               isRunning: actionCtx.anyBusy?.() || false,
               uptimeText: formatUptime(Date.now() - (actionCtx.startedAt || Date.now())),
+              pluginVersion: getLocalPluginVersionLabel(),
             })
           : value?.board === 'goal'
             ? buildGoalBoardCard({

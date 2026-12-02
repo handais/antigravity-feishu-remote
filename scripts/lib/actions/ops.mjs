@@ -3,11 +3,17 @@ import {
   buildCard,
   buildGitStatusCard,
   buildNotifyCard,
+  buildPluginUpdateCard,
   buildScopesCard,
   buildSystemSettingsCard,
   buildTimeoutCard,
 } from '../feishu-api.mjs';
 import { applyPendingAppScopes, queryAppScopes } from '../feishu-docs.mjs';
+import {
+  checkPluginUpdateAsync,
+  getLocalPluginVersionLabel,
+  performSafePluginUpdateAsync,
+} from '../plugin-update.mjs';
 import {
   createBackupSnapshot,
   findRollbackTarget,
@@ -60,6 +66,7 @@ export async function handleOpsAction(actionCtx) {
       chatState,
       isRunning: anyBusy(),
       uptimeText: formatUptime(Date.now() - (startedAt || Date.now())),
+      pluginVersion: getLocalPluginVersionLabel(),
     });
     if (inplace) {
       return toastCardResponse('info', '设置', card);
@@ -70,18 +77,108 @@ export async function handleOpsAction(actionCtx) {
     return toastCardResponse('info', '已打开设置');
   }
 
-  if (cmd === 'reset_frequent_actions') {
-    updateState((latest) => {
-      latest.panelActionUsage = {};
+  if (cmd === 'update_check') {
+    return wrapSlow('🔍 正在检查插件更新...', async () => {
+      try {
+        const checkFn = typeof actionCtx.checkPluginUpdate === 'function'
+          ? actionCtx.checkPluginUpdate
+          : typeof actionCtx.ctx?.checkPluginUpdate === 'function'
+            ? actionCtx.ctx.checkPluginUpdate
+            : checkPluginUpdateAsync;
+        const updateInfo = await checkFn({ config });
+        const card = buildPluginUpdateCard({ updateInfo, isRunning: anyBusy() });
+        const toastMsg = updateInfo?.hasUpdate ? '⬆️ 发现可用更新' : '✅ 已检查更新';
+        if (inplace) {
+          return toastCardResponse(updateInfo?.hasUpdate ? 'info' : 'success', toastMsg, card);
+        }
+        void sendToTarget(card).catch((err) => {
+          console.error('[feishu-remote] send plugin update card error:', err.message);
+        });
+        return toastCardResponse('info', toastMsg);
+      } catch (err) {
+        const errMsg = err?.message || String(err);
+        const card = buildPluginUpdateCard({ updateInfo: null, isRunning: anyBusy(), error: errMsg });
+        return toastCardResponse('error', `检查更新失败：${errMsg}`, inplace ? card : null);
+      }
     });
-    state.panelActionUsage = {};
-    const card = buildSystemSettingsCard({
-      config,
-      chatState,
-      isRunning: anyBusy(),
-      uptimeText: formatUptime(Date.now() - (startedAt || Date.now())),
+  }
+
+  if (cmd === 'update_exec') {
+    if (anyBusy()) {
+      return toastCardResponse('warning', '当前有任务运行或排队中，请先等待完成或中止后再升级');
+    }
+    return wrapSlow('🚀 正在备份快照并安全拉取更新...', async () => {
+      try {
+        const execFn = typeof actionCtx.performPluginUpdate === 'function'
+          ? actionCtx.performPluginUpdate
+          : typeof actionCtx.ctx?.performPluginUpdate === 'function'
+            ? actionCtx.ctx.performPluginUpdate
+            : performSafePluginUpdateAsync;
+        const res = await execFn({ config });
+        if (!res?.ok) {
+          const card = buildPluginUpdateCard({
+            updateInfo: res?.check || null,
+            isRunning: anyBusy(),
+            updateResult: res,
+            error: res?.error || '升级未完成',
+          });
+          return toastCardResponse('error', res?.error || '❌ 升级失败', inplace ? card : null);
+        }
+        if (res.alreadyUpToDate || !res.updated) {
+          const card = buildPluginUpdateCard({
+            updateInfo: res.check || null,
+            isRunning: anyBusy(),
+          });
+          return toastCardResponse('success', '✅ 当前已是最新版本', inplace ? card : null);
+        }
+
+        writePendingRestartNotice({
+          chatId: targetChatId,
+          openId,
+          sessionKey: runKey,
+          threadRootId,
+          replyInThread: Boolean(threadRootId),
+          action: 'update',
+          snapshotId: res.snapshot?.id || '',
+          previousHash: bootCodeHash,
+          previousVersion: res.previousVersion,
+          previousCommit: res.previousCommit,
+          newVersion: res.newVersion,
+          newCommit: res.newCommit,
+          requestedAt: Date.now(),
+        });
+        const scheduleRestart = typeof actionCtx.scheduleSelfRestart === 'function'
+          ? actionCtx.scheduleSelfRestart
+          : typeof actionCtx.ctx?.scheduleSelfRestart === 'function'
+            ? actionCtx.ctx.scheduleSelfRestart
+            : scheduleDaemonSelfRestart;
+        scheduleRestart({ delayMs: 700, onBeforeExit: stopWsForRestart });
+
+        const versionDesc = res.newVersion
+          ? `\`v${res.previousVersion || '?'} (${res.previousCommit || '-'})\` → \`v${res.newVersion} (${res.newCommit || '-'})\``
+          : `\`${res.previousCommit || '-'}\` → \`${res.newCommit || '-'}\``;
+        return toastCardResponse(
+          'success',
+          '✅ 更新完成，正在安全重启...',
+          buildCard({
+            title: '⬆️ 插件已更新，正在重启...',
+            template: 'wathet',
+            markdown: [
+              `- 版本变更：${versionDesc}`,
+              res.snapshot?.id ? `- 升级前快照：\`${res.snapshot.id}\`` : '',
+              res.depsInstalled ? '- 依赖更新：✅ 已同步 `npm install --omit=dev`' : '',
+              `- 预检结果：✅ 通过（${res.preflight?.checkedFiles?.length || 0} 个脚本）`,
+              '',
+              '预计 1~3 秒后自动上线，上线后会推送确认卡片。',
+            ].filter(Boolean).join('\n'),
+            footer: '如遇问题可使用升级前快照一键回滚',
+          }),
+        );
+      } catch (err) {
+        const errMsg = err?.message || String(err);
+        return toastCardResponse('error', `升级失败：${errMsg}`);
+      }
     });
-    return toastCardResponse('success', '🧹 已清空常用操作记录', inplace ? card : null);
   }
 
   if (cmd === 'ops' || cmd === 'backups') {

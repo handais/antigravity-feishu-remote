@@ -630,16 +630,27 @@ setTimeout(() => {
     return;
   }
   const isRollback = notice.action === 'rollback';
+  const isUpdate = notice.action === 'update';
   const threadRootId = String(notice.threadRootId || '').trim();
   const replyInThread = Boolean(threadRootId) && notice.replyInThread !== false;
+  const versionTransition = isUpdate && notice.newVersion
+    ? `v${notice.previousVersion || '?'} (${notice.previousCommit || '-'}) → v${notice.newVersion} (${notice.newCommit || '-'})`
+    : '';
   const lines = [
+    versionTransition ? `- **版本变更**：\`${versionTransition}\`` : '',
     `- **当前运行版本**：\`${bootCodeHash.slice(0, 8)}\``,
     notice.previousHash ? `- **切换前版本**：\`${String(notice.previousHash).slice(0, 8)}\`` : '',
-    isRollback && notice.snapshotId ? `- **恢复快照**：\`${notice.snapshotId}\`` : '',
+    (isRollback || isUpdate) && notice.snapshotId
+      ? `- **${isUpdate ? '升级前备份快照' : '恢复快照'}**：\`${notice.snapshotId}\``
+      : '',
     `- **进程 PID**：\`${process.pid}\``,
   ].filter(Boolean);
   const card = buildCard({
-    title: isRollback ? '✅ 已回滚并重启上线' : '✅ 飞书桥接已安全重启上线',
+    title: isRollback
+      ? '✅ 已回滚并重启上线'
+      : isUpdate
+        ? '✅ 插件已升级并重启上线'
+        : '✅ 飞书桥接已安全重启上线',
     template: 'green',
     markdown: lines.join('\n'),
     buttonRows: [[
