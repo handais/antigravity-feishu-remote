@@ -11,12 +11,19 @@
 
 **简体中文** · [English Documentation](./README_EN.md) · [更新日志](./CHANGELOG.md)
 
-[🎬 发布会演示](#-发布会演示keynote-preview) · [✨ 核心亮点](#-核心亮点feature-bento-grid) · [🏗️ 架构与安全](#-架构与零泄密安全模型) · [🤖 AI 一键部署](#-交给-ai-一键自动部署agent-quickstart) · [📋 飞书配置清单](#二飞书开放平台-3-分钟配置清单) · [📦 分享打包](#四如何打包分享给朋友)
+</div>
+
+# Antigravity Feishu Remote — 飞书 / Lark 远程控制 Google Antigravity（反重力）插件
+
+<div align="center">
+
+[🎬 发布会演示](#-发布会演示keynote-preview) · [✨ 核心亮点](#-核心亮点feature-bento-grid) · [⚖️ 方案对比](#-方案对比为什么用-feishu-remote) · [🏗️ 架构与安全](#-架构与零泄密安全模型) · [🤖 AI 一键部署](#-交给-ai-一键自动部署agent-quickstart) · [❓ 常见问题](#-常见问题faq) · [🖥️ 搭配 Mac 桌面操控](#五黄金搭档搭配-mac-control-操控-mac-桌面)
 
 </div>
 
 > **免公网 IP · 免内网穿透 · 零泄密隔离**  
-> 通过飞书 **WebSocket 长连接**，让你在手机（安卓 / iOS）或桌面飞书里随时指挥本机 **Antigravity (`agy`)**——实时看 **CardKit 2.0 打字机流式卡片**、多话题并发执行、拦截高危 Shell 命令、**电脑 ⇄ 手机双向会话接力**，甚至**在手机上直接修改并双检热更新本插件自身（支持快照一键回滚）**。  
+> **`antigravity-feishu-remote`** 是面向 **Google Antigravity（反重力、`agy`）** 的开源飞书 / Lark 远程控制与 MCP 插件。通过飞书 **WebSocket 长连接**，让你在手机（Android / iOS）或桌面端飞书里随时指挥本机 AI 编码助手——支持 **CardKit 2.0 打字机流式卡片**、单群多话题并发隔离、`/guard` 高危命令飞书审批、**电脑 ⇄ 手机双向会话接力**、飞书云文档 / Task v2 读写，以及插件自带的**检查更新与防变砖快照回滚**。  
+> **TL;DR (English)**: *`antigravity-feishu-remote` is a zero-public-IP Feishu / Lark WebSocket remote control and MCP Server plugin for **Google Antigravity (`agy`)**. It streams live CardKit 2.0 coding cards to your phone, isolates concurrent threads per Topic Group, enforces fail-closed mobile approval for risky shell commands (`/guard`), syncs Desktop ⇄ Mobile sessions, and includes safe in-app self-updates with automatic rollback snapshots.*  
 > 个人 `App Secret` 与白名单严格保存在 `~/.config/antigravity-feishu/`（Windows 为 `%USERPROFILE%\.config\antigravity-feishu\`，`0600` 权限），插件目录零密钥，打包即可安全分享给朋友。
 
 ---
@@ -65,6 +72,19 @@
     </td>
   </tr>
 </table>
+
+---
+
+## ⚖️ 方案对比：为什么用 `feishu-remote`？
+
+| 对比维度 | SSH / FRP 远程终端 | 普通 Webhook 回调机器人 | **`antigravity-feishu-remote`** |
+|---|---|---|---|
+| **公网 IP / 端口映射** | 需要公网 VPS、内网穿透或组网 | 需要公网 HTTPS 域名接收回调 | **不需要**，官方 WebSocket 长连接开箱即用 |
+| **手机端阅读与交互** | 小屏敲终端命令行、滚动痛苦 | 纯文本或单条通知，无流式进度 | **CardKit 2.0 实时打字机流式卡片** + 一键控制面板按钮 |
+| **并发与会话管理** | 需手动开多个 `tmux` 窗格 | 多任务容易串台混消息 | **话题群自动按楼层隔离并发**（默认最多 4 路），不串线 |
+| **电脑 ⇄ 手机接力** | 电脑桌面端进度无法主动推手机 | 单向通知，难无缝接管本地会话 | 离开电脑自动推送桌面端结果，支持 **一键接管** 与 **`/handoff` 同步** |
+| **安全与防误操作** | 全权暴露 Shell，无二次审批 | 密钥常混在项目配置里，难管控 | **`/guard` 高危命令 Fail-Closed 卡片审批** + 凭证 `~/.config` 物理隔离 |
+| **插件更新与自迭代** | 需手动 SSH 上去拉代码重启 | 无自带体检与回滚保护 | 支持 **`🛠️ 设置 → ⬆️ 检查更新` / `/update`**（快照 → 预检 → 失败自动回滚） |
 
 ---
 
@@ -392,8 +412,10 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs test-send --panel
 node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs test-send --dirs
 node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs send-file ~/Desktop/screenshot.png
 
-# 代码体检 / 安全重启 / 快照与回滚
+# 代码体检 / 检查更新 / 安全重启 / 快照与回滚
 node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs check
+node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs check-update
+node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs update
 node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs safe-restart
 node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs backups
 node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs snapshot
@@ -443,6 +465,30 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs pack --out ~/Desktop
 1. 在手机飞书给机器人下达桌面任务（如「帮我打开 Obsidian 重载插件并截张图发我」）；
 2. 本机 Antigravity 自动按 `mac-control` 的 CLI 优先策略完成交互，并用 Retina 自适应截屏抓取桌面画面（自带无焦点实时透明 HUD 与修饰键自动复位）；
 3. 再通过 `feishu-remote` 自带的 `feishu_send_file` MCP 工具，把桌面截图直接回传到手机飞书。
+
+---
+
+## ❓ 常见问题（FAQ）
+
+### 如何免公网 IP 用手机飞书远程控制本机 Google Antigravity（反重力）？
+
+直接在飞书开放平台创建一个企业自建应用，在「事件与回调」选择 **使用长连接（WebSocket）接收事件**，并在本机通过 `cli.mjs setup` 与 `cli.mjs start` 启动常驻守护进程即可。因为是本机主动向飞书建立出站长连接，不需要公网 IP、域名或 FRP 内网穿透。
+
+### 支持哪些操作系统？Windows 和 Linux 可以用吗？
+
+**macOS 是主力开发环境**，已完整实机跑通 `launchd` 开机常驻、`/desktop` 桌面会话接管和离开电脑感应。**Linux（`systemd --user`）与原生 Windows（含 `GetLastInputInfo` 离开感应及 WSL2）** 已完成跨平台适配并通过三平台 CI 冒烟与单元测试，欢迎在实机遇到兼容问题时附上 `cli.mjs status` 反馈。
+
+### 把插件目录打包分享给朋友会泄露我的飞书 App Secret 或聊天记录吗？
+
+**不会。** 所有个人敏感凭证（`config.json`）、会话状态（`state.json`）、OAuth 授权（`user-auth.json`）以及运行日志/快照全部物理隔离在 `~/.config/antigravity-feishu/`（权限 `0600`/`0700`）。插件代码目录内没有任何密钥，用 `cli.mjs pack` 打出的 `.zip` 也不包含任何个人数据。
+
+### 远程执行 `rm -rf` 或强制推送这类高危命令怎么防误操作？
+
+插件内置 `PreToolUse` 钩子（`feishu-risky-command-guard`），默认开启（可用 `/guard on|off` 切换）。当远程触发 `rm -rf`、`git push --force`、`sudo`、系统目录覆写或远程脚本管道执行等高危操作时，会立刻暂停执行并向手机飞书发送审批卡片，超时自动 **Fail-Closed 拒绝**。
+
+### 后续插件有新版本怎么安全升级？
+
+在飞书控制面板点击 **「🛠️ 设置 → ⬆️ 检查更新」**（或直接发送 `/update`），即可查看远端新提交与 GitHub Release 说明；确认后点击 **「🚀 一键安全升级」**，系统会自动先存档备份快照、`git merge --ff-only`、按需同步依赖、跑完语法与导入预检再重启（预检失败会自动回滚，不会变砖）。终端用户也可执行 `node scripts/cli.mjs update`。
 
 ---
 

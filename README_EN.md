@@ -13,7 +13,9 @@
 
 </div>
 
-Control your local **Antigravity** CLI / IDE directly from **Feishu** or **Lark** (mobile or desktop) over a **WebSocket long connection**—no public IP, reverse proxy, or webhook server required. Includes **CardKit 2.0** typewriter streaming, multi-turn session management, Topic Group parallel threads, `/guard` high-risk command approval, **bidirectional Desktop ⇄ Mobile session handoff** (`/desktop`, `/handoff`, `feishu_read_mobile_session`), **safe mobile self-iteration of the plugin itself** (edit plugin code right from Feishu, `/reload` syntax + smoke dual-check hot-restart, and one-tap snapshot `/rollback`), MCP proactive messaging & cloud doc tools, and a `Stop` completion notification hook.
+# Antigravity Feishu Remote — Feishu / Lark Remote Control & MCP Plugin for Google Antigravity
+
+Control your local **Google Antigravity (`agy`)** CLI and Desktop IDE directly from **Feishu** or **Lark** (mobile or desktop) over a **WebSocket long connection**—no public IP, reverse proxy, FRP tunnel, or webhook server required. Designed for remote AI coding and agent orchestration on the go, it bundles **CardKit 2.0** typewriter streaming, Topic Group parallel threads, `/guard` high-risk command approval, **bidirectional Desktop ⇄ Mobile session handoff** (`/desktop`, `/handoff`, `feishu_read_mobile_session`), **safe in-chat self-updates & mobile self-iteration** (`/update`, `/reload`, snapshot `/rollback`), an official **Feishu MCP Server** (`feishu-remote-tools`), and a `Stop` completion notification hook.
 
 ---
 
@@ -168,6 +170,7 @@ Follow README_EN.md: install into the global Antigravity plugin directory (~/.ge
 | `check` | Two-stage syntax (`node --check`) and ESM import/export verification |
 | `safe-restart` | Run `check`, save a snapshot, and restart only if validation passes |
 | `snapshot` / `backups` / `rollback` | Manage deduplicated code snapshots in `~/.config/antigravity-feishu/backups/` (max 5) |
+| `check-update` / `update` | Check GitHub Releases & `origin/main` updates and safely backup, fast-forward pull, preflight-check, and restart |
 | `status` / `logs [--lines N]` | Inspect daemon status, masked config, and stdout/stderr logs |
 | `test-send [--panel\|--dirs]` | Send a test or interactive control card to the bound user |
 | `send-file <path> [--as-file]` | Upload and send a local image or file to Feishu/Lark (sensitive paths blocked) |
@@ -193,7 +196,7 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/smoke-test.mjs
 - **Command Dashboards**: `/goal`, `/swarm` / `/teamwork`, `/schedule`, `/plan` / `/grill-me` (open dedicated launch, live team/step telemetry, cron preset, and plan-approval dashboards when invoked without arguments)
 - **Execution Controls**: `/mode [accept-edits|plan|auto|full|default|full 30m]`, `/model [id|default]`, `/effort [low|medium|high|xhigh|max|default]`, `/timeout [minutes|0]`, `/guard [on|off]`, `/queue`, `/stop`
 - **Sessions & Handoff**: `/new`, `/sessions [all|here]`, `/use <index|id>`, `/desktop [keyword]` (`/pc` — preview & take over local CLI/Desktop sessions), `/topic [set|clear]`, `/unlink`, `/handoff [cli|desktop]` (`/back`)
-- **Files, Docs & Ops**: `/send <path> [--file]` (sensitive paths blocked), `/doc ...`, `/tasks` (`/todo`), `/git`, `/scopes`, `/notify [on|away [min]|off]`, `/ops`, `/check`, `/reload`, `/snapshot`, `/rollback`
+- **Files, Docs & Ops**: `/send <path> [--file]` (sensitive paths blocked), `/doc ...`, `/tasks` (`/todo`), `/git`, `/scopes`, `/notify [on|away [min]|off]`, `/update`, `/ops`, `/check`, `/reload`, `/snapshot`, `/rollback`
 
 ---
 
@@ -230,6 +233,39 @@ Need to drive native macOS desktop apps from Feishu/Lark on your phone (e.g., re
 1. Send a desktop instruction from mobile Feishu;
 2. Local Antigravity executes native app CLIs + `mac-control` GUI actions with Retina 2x coordinate mapping, CJK IME paste protection, live click-through Swift HUD feedback, and automatic modifier cleanup;
 3. `feishu-remote`'s `feishu_send_file` MCP tool delivers the captured PNG screenshot straight back to your phone.
+
+---
+
+## Comparison: Why `antigravity-feishu-remote`?
+
+| Dimension | SSH / FRP Tunnel | Plain Webhook Bot | **`antigravity-feishu-remote`** |
+|---|---|---|---|
+| **Public IP / Reverse Proxy** | Requires VPS or tunnel setup | Requires public HTTPS endpoint | **None required** (outbound Feishu/Lark WebSocket) |
+| **Mobile UX** | Typing CLI commands on a phone screen | Static text notifications only | **Live CardKit 2.0 streaming cards** & tap-to-run buttons |
+| **Concurrency & Threading** | Manual `tmux` panes | Messages collide in one chat | **Per-thread Topic Group isolation** (up to 4 concurrent runs) |
+| **Desktop ⇄ Mobile Handoff** | No push from desktop sessions | One-way alerts only | Auto idle-aware alerts + **1-tap takeover** & `/handoff` sync |
+| **Security Guardrails** | Full shell exposure | Secrets mixed in project files | **Fail-closed `/guard` card approval** & isolated `0600` credentials |
+| **Updates & Recovery** | Manual SSH pull & restart | No built-in rollback | **In-chat `/update` / Settings check**, snapshot & auto-rollback |
+
+---
+
+## FAQ
+
+### How do I remotely control Google Antigravity from Feishu or Lark without a public IP?
+
+Create a Feishu/Lark custom app with **Persistent Connection (WebSocket)** enabled for events and card callbacks, then configure and start the local daemon with `cli.mjs setup` and `cli.mjs start`. Because the bridge initiates outbound WebSocket connections, no public IP, domain, or FRP tunnel is needed.
+
+### Which operating systems are supported?
+
+**macOS is the primary daily-driven platform** (full `launchd` persistence, `/desktop` session indexing, and idle detection). **Linux (`systemd --user`) and native Windows (including `GetLastInputInfo` idle probe & WSL2)** are cross-platform adapted and verified in 3-OS GitHub Actions CI.
+
+### Does sharing the plugin leak my Feishu App Secret or chat history?
+
+**No.** Credentials (`config.json`), session state (`state.json`), OAuth tokens (`user-auth.json`), logs, and snapshots reside strictly in `~/.config/antigravity-feishu/` (`0700`/`0600`). Running `cli.mjs pack` generates a clean shareable `.zip` with zero personal secrets.
+
+### How does `/guard` prevent accidental destructive shell commands from mobile?
+
+When `feishu-risky-command-guard` (`PreToolUse`) is enabled, destructive patterns such as `rm -rf`, `git push --force`, `sudo`, or `curl | sh` pause execution and send an interactive Feishu approval card with a fail-closed timeout.
 
 ---
 

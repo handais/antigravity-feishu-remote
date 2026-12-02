@@ -11,7 +11,7 @@
     "test:suite": "node --test tests/*.test.mjs",
     "test": "npm run check && npm run test:smoke && npm run test:suite"
   },
-  "description": "Feishu WebSocket remote control bridge, MCP server, and completion hook for Antigravity",
+  "description": "Feishu / Lark WebSocket remote control bridge, MCP server, and completion hook for Google Antigravity",
   "files": [
     "plugin.json",
     "mcp_config.json",
@@ -31,12 +31,18 @@
   },
   "keywords": [
     "antigravity",
+    "google-antigravity",
+    "antigravity-plugin",
     "feishu",
+    "feishu-bot",
     "lark",
+    "lark-bot",
     "mcp",
+    "mcp-server",
     "remote-control",
-    "websocket",
-    "ai-agent"
+    "coding-agent",
+    "ai-agent",
+    "websocket"
   ],
   "repository": {
     "type": "git",
