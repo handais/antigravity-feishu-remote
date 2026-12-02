@@ -369,10 +369,12 @@ export async function handleDesktopAction(actionCtx) {
     const title = detail?.title || summary || '(电脑端接管对话)';
     const summarize = Boolean(value?.summarize);
     const targetCwdPreview = rawCwd || detail?.workspace || chatState.cwd;
-    const safeTitle = sanitizeForFeishuMarkdown(title).replace(/\s+/g, ' ').slice(0, 36);
+    const plainTitle = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 60) || '(电脑端接管对话)';
+    const safeTitle = sanitizeForFeishuMarkdown(plainTitle);
 
     const rootCard = buildCard({
-      title: `🧵 接管：${safeTitle}`,
+      title: plainTitle,
+      summary: plainTitle,
       template: 'green',
       markdown: [
         detail?.takeoverMode === 'native'
