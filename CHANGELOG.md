@@ -6,9 +6,21 @@ All notable changes to **Feishu Remote (飞书远程控制)** are documented in 
 
 ## [Unreleased]
 
+---
+
+## [1.2.0] - 2026-12-04
+
 ### Added / 新增
-- **Command Dashboards & Persistent Workflow Sessions (`agy-session-pool.mjs`, `command-boards.mjs`)**
-  - Dedicated interactive dashboards for `/goal`, `/swarm` / `/teamwork`, `/schedule`, and `/plan` / `/grill-me`, plus `buildNewSessionCard` summary cards on `/new` and `menu_new`.
+- **Account Quota Usage (`/usage` / `/quota`) & Low-Quota Footer Alerts (`agy-usage.mjs`)**
+  - View 5-hour and weekly remaining quota plus reset countdown per model group (`Gemini Models`, `Claude and GPT models`) via `/usage`, `/quota`, `/status`, Settings, or Bot Menu (`menu_usage`), backed by a 5-minute in-memory async cache with request deduplication and failure backoff.
+  - Keeps turn footers clean when healthy and automatically appends a concise footer warning (`⚠️` ≤ 20%, `🚨` ≤ 5%) and `📊 查看额度` button only when the active model group's quota is low.
+- **`ask_question` Interactive Card Bridge & Desktop 1-Tap Answer (`pre-tool-ask-question.mjs`, `ask-question-bridge.mjs`)**
+  - Added `feishu-ask-question-bridge` `PreToolUse` hook to render single/multi-select Feishu interactive cards for bridge-spawned `ask_question` prompts.
+  - Added 1-tap `desktop_ask_answer` takeover buttons on desktop `Stop` notification cards when a desktop session pauses on `ask_question`.
+- **In-Chat & CLI Safe Self-Upgrade (`/update`, `plugin-update.mjs`)**
+  - Check GitHub Releases / `origin/main` updates and run backup-snapshot → fast-forward merge → dependency sync → preflight check → safe restart with automatic rollback on failure (`cli.mjs check-update` / `update`, Settings `⬆️ 检查更新`).
+- **Command Dashboards, Persistent Workflow Sessions & MCP Topic Routing (`agy-session-pool.mjs`, `command-boards.mjs`)**
+  - Dedicated interactive dashboards for `/goal`, `/swarm` / `/teamwork`, `/schedule`, and `/plan` / `/grill-me`, plus `buildNewSessionCard` summary cards on `/new` and `menu_new`, `/goal` automatic unlimited `full` escalation, `/timeout` settings sub-page, and MCP active topic-thread auto-routing.
   - Persistent open-stdin `agy` session pool for long-running workflows and unsolicited background wakeups, plus per-chat timeout isolation and callback `threadRootId` self-routing across daemon restarts.
 - **Security, Guardrails & CLI Hardening**
   - Added `--app-secret-stdin` (with TTY check) / `FEISHU_APP_SECRET` setup support, advisory file locks (`withFileLock`) around `updateState` / `updateConfig` (including `cli.mjs setup`) and `stop-notify` dedup state, sensitive file enforcement in `sendLocalMedia()` (blocking `~/.gemini/`, `~/.config/gcloud/`, `~/.git-credentials`, histories, `*.p8`/`*.kdbx`), external doc/task prompt-injection framing, `write_file`/`edit_file` path protection in `PreToolUse`, and `0600` daemon log permission enforcement.
@@ -17,8 +29,12 @@ All notable changes to **Feishu Remote (飞书远程控制)** are documented in 
 - Changed default `security.autoBindFirstUser` to `false` (fail-closed unless `--allow-open-id` or `--auto-bind true` is configured).
 - Excluded README marketing media (`keynote-demo.gif`, banner SVGs) and local config/DB artifacts from `cli.mjs pack`, shrinking shareable plugin archives by ~97%.
 - Batched SQLite metadata lookups in `mobile-handoff.mjs`, switched Feishu media downloads to temp-file streaming with collision-safe suffixes, made `turn_send_file` and slow card actions asynchronous (with error-card fallback) to avoid Feishu's 3-second callback timeout, skipped redundant `updateState` writes on non-expired slash commands, and pinned CI action commit SHAs.
+- Improved README GEO/SEO structure, added companion `antigravity-mac-control` cross-reference, and removed the redundant `reset_frequent_actions` button from Settings.
 
 ### Fixed / 修复
+- Auto-recovered from stale `conversation not found` errors (`agy 1.5.20+`) and added `agy 1.5.21` headless auto-denied permission diagnosis with mode-switch recovery buttons.
+- Filtered Feishu CardKit 2.0 client-upgrade fallback placeholder text in `extractInteractiveCardText()` when quoting interactive cards.
+- Used plain title and summary on desktop takeover topic root cards.
 - Deferred `DONE` reactions until background subagent/workflow sessions actually complete (`Typing` while active -> `🔄 后台协作新进展（进行中）` -> `✅ 后台协作新进展（已完成）` + swap `Typing` to `DONE`), preventing member status checks or dispatch completion from suppressing final notifications.
 - Fixed `asyncTurn` vs `runTurn` collisions, orphaned detached `agy` exit cleanup, temp-`full` expiry persistent session release, desktop takeover state reset, slash-command newline preservation, `defaultReceiveId` group `oc_...` `open_id` assumptions, Windows `cmd.exe` parameter & OAuth URL `&` handling, `getBotOpenId()` fail-open group mentions, empty fenced-block chunking, and skills pagination/prefix filtering.
 

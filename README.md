@@ -255,6 +255,7 @@ https://github.com/handais/antigravity-feishu-remote
    - `/doc`：读取或生成飞书云文档（`/doc <链接|ID>`、`/doc create 标题 | Markdown`、`/doc write 链接 | Markdown`）
    - `/tasks`（或 `/todo`）：查看、新建（`/tasks add 标题 | 说明`）、勾选完成或一键交给 Antigravity 执行飞书任务中心待办（需先配置 OAuth 回调并运行一次 `cli.mjs auth`）
    - `/ops`（或 `/backups`）：打开**运维与自迭代面板**（查看运行版本 vs 磁盘版本、触发代码体检、保存快照、安全重启、二次确认回滚历史快照）
+   - `/update`：检查 GitHub Release 与远端提交更新，支持一键安全升级（自动备份快照、同步依赖、预检重启，失败自动回滚）
    - `/reload`：执行语法 + ESM 导入双阶段预检，通过后安全重启守护进程并推送上线确认卡片
    - `/check`：仅执行插件脚本代码体检（`node --check` + 导入导出检查），不重启
    - `/snapshot` / `/rollback [快照ID]`：手动保存当前可用快照，或回滚到上一版快照（带确认按钮）
@@ -275,6 +276,7 @@ https://github.com/handais/antigravity-feishu-remote
    - `/effort [low|medium|high|xhigh|max|default]`：查看或切换推理强度（控制面板也可直接点 `🎛️ 强度`）
    - `/notify [on|away [分钟]|off]`（别名 `/mute` / `/unmute`）：切换桌面端完成提醒（始终 / 仅离开电脑时通过键鼠空闲检测提醒 / 关闭）
    - `/model [模型名|default]` / `/models`：查看可用模型或切换模型（支持点击按钮切换）
+   - `/usage [refresh]`（别名 `/quota`）：查询 5 小时与每周账户剩余额度及刷新倒计时（5 分钟异步缓存，仅当前模型分组余量 ≤ 20% 时在任务页脚自动预警）
    - `/stop`（或 `/cancel`）：立即中止当前正在执行的任务
    - **多模态收发**：手机直接发送图片/截图、文件（PDF/代码/文档）、语音或图文混排，自动下载至 `~/.config/antigravity-feishu/inbox/`（7 天自动清理）并由 Antigravity 原生读取分析。
    - **基础存储与性能治理**：`mcp-server.mjs` 按需懒加载飞书 SDK；守护进程默认 `warn` 级静音并带本地时间戳，启动及每 24 小时自动原地截断超 5 MB 的日志文件，并限制 `inbox/` 附件 7 天过期与 200 MB 总上限。
@@ -284,9 +286,9 @@ https://github.com/handais/antigravity-feishu-remote
    - `feishu_list_tasks` / `feishu_create_task` / `feishu_complete_task`：查询个人/清单待办、创建或完成飞书 Task v2 任务（需先在飞书后台配置 `http://127.0.0.1:18923/callback` 并运行一次 `cli.mjs auth`）。
    - `feishu_list_mobile_sessions` / `feishu_read_mobile_session`：在桌面端直接读取你在手机飞书上聊过的 CLI 会话记录、改动文件与最新结论，无需手动翻日志路径。
    - `feishu_bridge_status` / `feishu_manage_bridge`：直接查询或启停桥接后台服务。
-4. **任务完成提醒 & 电脑→手机接力 Hook（`Stop`） & 高危命令审批（`PreToolUse`）**：
-   - 当你在电脑端发起的任务执行结束时，若该对话已绑定过未关闭的话题楼，通知会自动**静默回流到原话题楼**（附带 `🔄 同步电脑最新进展` 与 `🔓 结束本楼追踪`）；否则发往私聊总收件箱，提供 **`🧵 新开话题接管`** 与 **`📱 当前私聊接管`** 双选项及**最新回复结果预览**。
-   - 当飞书桥接拉起的子任务尝试执行高危 Shell 命令时，`PreToolUse` Hook 自动向飞书推送审批卡片，确认后才放行。
+4. **任务完成提醒 & 电脑→手机接力 Hook（`Stop`） & 审批/提问桥接（`PreToolUse`）**：
+   - 当你在电脑端发起的任务执行结束时，若该对话已绑定过未关闭的话题楼，通知会自动**静默回流到原话题楼**（附带 `🔄 同步电脑最新进展` 与 `🔓 结束本楼追踪`）；否则发往私聊总收件箱，提供 **`🧵 新开话题接管`** 与 **`📱 当前私聊接管`** 双选项及**最新回复结果预览**。若电脑端任务暂停在 `ask_question` 待选问题处，提醒卡片还会直接附带**一键点选并接管继续**按钮（`desktop_ask_answer`）。
+   - 当飞书桥接拉起的子任务尝试执行高危 Shell 命令或触发 `ask_question` 交互提问时，`PreToolUse` Hook（`feishu-risky-command-guard` / `feishu-ask-question-bridge`）会自动向飞书推送审批或单选/多选交互卡片，确认后才继续执行。
    - 飞书每轮任务结束后，若修改了本地文件，完成卡片会自动附带 **`🔍 看改动 Diff`**、**`📄 查看改动文件`** 与 **`📥 发到聊天`** 快捷按钮。
 
 </details>
@@ -345,7 +347,7 @@ https://github.com/handais/antigravity-feishu-remote
    - **回调配置**：订阅方式选择 **「使用长连接接收回调」**，添加回调 **`card.action.trigger`**（用于响应控制面板、目录浏览、队列、权限、Git、重试等卡片按钮点击）。
 5. **机器人自定义菜单（推荐，不用打字直接点）**：
    - 在 **应用能力 → 机器人 → 机器人自定义菜单** 中开启（推荐「悬浮菜单」或底部菜单）。
-   - 每个菜单项推荐把「响应动作」设为 **「推送事件」**，Event Key 可设为：`menu_panel`（控制面板）、`menu_commands`（命令与 Skills）、`menu_new`（新对话）、`menu_stop`（中止任务）；也支持 `menu_dirs`、`menu_effort`、`menu_git`、`menu_scopes`、`menu_queue`、`menu_mode_temp_full`、`menu_ops`、`menu_reload`、`menu_sessions`、`menu_models`、`menu_mode_full`、`menu_goal`、`menu_swarm`、`menu_schedule`、`menu_plan`、`menu_help`（或直接发送 `/panel`、`/`、`/new`、`/stop`）。
+   - 每个菜单项推荐把「响应动作」设为 **「推送事件」**，Event Key 可设为：`menu_panel`（控制面板）、`menu_commands`（命令与 Skills）、`menu_new`（新对话）、`menu_stop`（中止任务）；也支持 `menu_dirs`、`menu_effort`、`menu_git`、`menu_scopes`、`menu_queue`、`menu_mode_temp_full`、`menu_ops`、`menu_reload`、`menu_sessions`、`menu_models`、`menu_usage`、`menu_mode_full`、`menu_goal`、`menu_swarm`、`menu_schedule`、`menu_plan`、`menu_help`（或直接发送 `/panel`、`/`、`/new`、`/stop`）。
 6. **版本管理与发布**：创建版本并发布（如果只给自己用，可发布为仅自己/指定测试人员可见）。
 7. 在 **凭证与基础信息** 页面复制 **`App ID`** 和 **`App Secret`**。
 

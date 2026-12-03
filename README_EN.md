@@ -154,7 +154,7 @@ Follow README_EN.md: install into the global Antigravity plugin directory (~/.ge
 5. Under **Events & Callbacks**:
    - **Events**: Select **Receive events via persistent connection (WebSocket)** and subscribe to `im.message.receive_v1` and `application.bot.menu_v6`.
    - **Callbacks**: Select **Receive callbacks via persistent connection (WebSocket)** and subscribe to `card.action.trigger`.
-6. *(Optional)* Under **Bot Custom Menu**, add menu buttons pushing event keys `menu_panel`, `menu_commands`, `menu_new`, `menu_stop` (also supports `menu_skills`, `menu_dirs`, `menu_effort`, `menu_git`, `menu_scopes`, `menu_queue`, `menu_mode_temp_full`, `menu_ops`, `menu_reload`, `menu_sessions`, `menu_models`, `menu_mode_full`, `menu_goal`, `menu_swarm`, `menu_schedule`, `menu_plan`, `menu_help`).
+6. *(Optional)* Under **Bot Custom Menu**, add menu buttons pushing event keys `menu_panel`, `menu_commands`, `menu_new`, `menu_stop` (also supports `menu_skills`, `menu_dirs`, `menu_effort`, `menu_git`, `menu_scopes`, `menu_queue`, `menu_mode_temp_full`, `menu_ops`, `menu_reload`, `menu_sessions`, `menu_models`, `menu_usage`, `menu_mode_full`, `menu_goal`, `menu_swarm`, `menu_schedule`, `menu_plan`, `menu_help`).
 7. Under **Version Management & Release**, create and publish a version (can be scoped to yourself or test users).
 8. Message your bot once in private chat (e.g. `hi` or `/help`) to verify the welcome/control panel.
 
@@ -194,7 +194,7 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/smoke-test.mjs
 
 - **Control & Navigation**: `/panel` (interactive control panel), `/dirs [-a]` (browse/pin directories, toggle hidden dot-directories), `/cd <path|keyword>`, `/pin`, `/` or `/skills` (built-in `agy` commands, command boards & local skills), `/status`, `/help`
 - **Command Dashboards**: `/goal`, `/swarm` / `/teamwork`, `/schedule`, `/plan` / `/grill-me` (open dedicated launch, live team/step telemetry, cron preset, and plan-approval dashboards when invoked without arguments)
-- **Execution Controls**: `/mode [accept-edits|plan|auto|full|default|full 30m]`, `/model [id|default]`, `/effort [low|medium|high|xhigh|max|default]`, `/timeout [minutes|0]`, `/guard [on|off]`, `/queue`, `/stop`
+- **Execution Controls**: `/mode [accept-edits|plan|auto|full|default|full 30m]`, `/model [id|default]`, `/usage [refresh]` (`/quota` — check 5h/weekly account quota & reset countdown with low-quota footer alerts), `/effort [low|medium|high|xhigh|max|default]`, `/timeout [minutes|0]`, `/guard [on|off]`, `/queue`, `/stop`
 - **Sessions & Handoff**: `/new`, `/sessions [all|here]`, `/use <index|id>`, `/desktop [keyword]` (`/pc` — preview & take over local CLI/Desktop sessions), `/topic [set|clear]`, `/unlink`, `/handoff [cli|desktop]` (`/back`)
 - **Files, Docs & Ops**: `/send <path> [--file]` (sensitive paths blocked), `/doc ...`, `/tasks` (`/todo`), `/git`, `/scopes`, `/notify [on|away [min]|off]`, `/update`, `/ops`, `/check`, `/reload`, `/snapshot`, `/rollback`
 
@@ -211,8 +211,9 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/smoke-test.mjs
   - `feishu_bridge_status` / `feishu_manage_bridge` — inspect masked config and start/stop/restart/read daemon logs
   - `feishu_list_mobile_sessions` / `feishu_read_mobile_session` — sync recent mobile Feishu CLI transcripts and modified files back to Desktop App
 - **Lifecycle Hooks (`hooks.json`)**:
-  - `feishu-stop-notify` (`Stop`): fires when local desktop/CLI Antigravity sessions finish, sending a completion card with **Take Over Session** and **Switch Directory** buttons (respecting `on` / `away` / `off` notify modes and skipping child sessions).
+  - `feishu-stop-notify` (`Stop`): fires when local desktop/CLI Antigravity sessions finish, sending a completion card with **Take Over Session**, **Switch Directory**, and 1-tap `desktop_ask_answer` takeover buttons when paused on `ask_question` (respecting `on` / `away` / `off` notify modes and skipping child sessions).
   - `feishu-risky-command-guard` (`PreToolUse` on `run_command`, `write_file`, `edit_file`): evaluates risky shell commands or writes targeting sensitive directories in bridge-spawned runs, sending a fail-closed Feishu approval card when enabled (`/guard on|off`).
+  - `feishu-ask-question-bridge` (`PreToolUse` on `ask_question`): renders single/multi-select Feishu interactive cards for `ask_question` prompts in bridge-spawned runs and forwards the user's selection back to Antigravity.
 - **Skill (`skills/feishu-remote/SKILL.md`)** & **Rules (`rules/AGENTS.md`)**:
   - Guides Antigravity on setup, troubleshooting, packaging, and strict credential isolation.
 

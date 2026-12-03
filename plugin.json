@@ -2,7 +2,7 @@
   "name": "feishu-remote",
   "displayName": "Feishu Remote (飞书远程控制)",
   "description": "Remotely control local Google Antigravity (反重力 / agy) from Feishu / Lark mobile or desktop via WebSocket long connection (no public IP required), with CardKit 2.0 streaming, Topic Group concurrency, /guard command approval, MCP push & cloud doc tools, built-in self-update, and desktop completion handoff hooks. / 通过飞书长连接在手机上远程操控本机 Google Antigravity（反重力），附带流式卡片、高危审批、飞书 MCP 推送与云文档读写、一键安全更新与完成提醒 Hook。",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": {
     "name": "handais",
     "url": "https://github.com/handais"
