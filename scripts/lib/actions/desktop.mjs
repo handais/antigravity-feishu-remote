@@ -12,6 +12,7 @@ import {
 } from '../feishu-api.mjs';
 import {
   buildDesktopHandoffContext,
+  extractLatestAskQuestion,
   getDesktopSessionDetail,
   listDesktopSessions,
 } from '../desktop-sessions.mjs';
@@ -590,6 +591,77 @@ export async function handleDesktopAction(actionCtx) {
     return typeof actionCtx.runWithinBudget === 'function'
       ? actionCtx.runWithinBudget('💻 正在生成交接卡片...', runHandoff)
       : runHandoff();
+  }
+
+  if (cmd === 'desktop_ask_answer') {
+    const convId = arg.trim();
+    const qIdx = Number(value?.q ?? 0);
+    const optIdx = Number(value?.o);
+    if (!convId || !Number.isInteger(qIdx) || qIdx < 0 || !Number.isInteger(optIdx) || optIdx < 0) {
+      return toastCardResponse('error', '无效的桌面选项参数');
+    }
+    const detail = getDesktopSessionDetail(convId);
+    if (!detail) {
+      return toastCardResponse('error', '未找到对应的电脑端对话记录');
+    }
+    const questions = extractLatestAskQuestion(detail.brainDir);
+    const chosenQuestion = questions?.[qIdx];
+    const chosenOption = chosenQuestion?.options?.[optIdx];
+    if (!chosenQuestion || !chosenOption) {
+      return toastCardResponse('warning', '该电脑端问题选项已过期或不可用，请接管后直接文字回复');
+    }
+
+    const wasRunning = Boolean(runKey && activeRuns.has(runKey));
+    if (wasRunning && runner.getQueueForChat(runKey).length >= 5) {
+      return toastCardResponse('warning', '当前任务队列已满（最多 5 条），请稍后再试');
+    }
+
+    runner?.releasePersistentSession?.(runKey);
+    let takeoverInfo;
+    updateState((latest) => {
+      const targetChat = getOrCreateChatState(latest, runKey, config);
+      takeoverInfo = applyDesktopTakeover({
+        chatState: targetChat,
+        convId,
+        fallbackCwd: String(value?.cwd || '').trim(),
+        fallbackSummary: detail.title,
+      });
+      Object.assign(chatState, targetChat);
+    });
+
+    const promptText = `针对电脑端待确认问题「${chosenQuestion.question}」，我选择第 ${optIdx + 1} 项：${chosenOption}。请按此选择继续执行。`;
+    void runner.enqueueOrExecutePrompt({
+      text: promptText,
+      displayPreview: `☑️ 选${optIdx + 1}继续：${chosenOption.slice(0, 20)}`,
+      chatId: targetChatId,
+      openId,
+      messageId: '',
+      sessionKey: runKey,
+      threadRootId,
+      replyInThread: Boolean(threadRootId),
+      config,
+    }).catch((err) => {
+      console.error('[feishu-remote] desktop_ask_answer prompt error:', err);
+    });
+
+    const card = buildCard({
+      title: '✅ 已选定选项并接管继续',
+      template: 'green',
+      markdown: [
+        `- **待确认问题**：${sanitizeForFeishuMarkdown(chosenQuestion.question)}`,
+        `- **你的选择**：\`第 ${optIdx + 1} 项 · ${sanitizeForFeishuMarkdown(chosenOption)}\``,
+        `- **接管模式**：${takeoverInfo?.mode === 'handoff' ? '🔄 摘要接管' : '✅ 原生直连'}（目录 \`${chatState.cwd}\`）`,
+        '',
+        wasRunning
+          ? '已加入当前队列，稍候自动继续执行。'
+          : '已触发继续执行，请留意下方流式卡片。',
+      ].join('\n'),
+      buttonRows: [[
+        { label: '⚙️ 控制面板', type: 'primary', value: { cmd: 'panel', inplace: true } },
+        { label: '💻 电脑对话', value: { cmd: 'desktop_list', filter: 'all', inplace: true } },
+      ]],
+    });
+    return toastCardResponse('success', `✅ 已选择第 ${optIdx + 1} 项并接管继续`, card);
   }
 
   return null;

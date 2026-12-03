@@ -17,6 +17,7 @@ import {
 } from './config.mjs';
 import {
   buildAgySkillsCard,
+  buildCard,
   buildControlPanelCard,
   buildDesktopSessionsCard,
   buildDirSearchCard,
@@ -30,12 +31,16 @@ import {
   buildScopesCard,
   buildTasksCard,
   buildTimeoutCard,
+  buildUsageCard,
   canonicalizeDirPath,
   getActivePendingCommand,
+  patchCard,
   replyCard as sendReplyCard,
   searchDirsFuzzy,
   sendLocalMedia,
+  stampCardThreadRoot,
 } from './feishu-api.mjs';
+import { defaultUsageTracker, formatCompactUsageInline } from './agy-usage.mjs';
 import { listDesktopSessions } from './desktop-sessions.mjs';
 import {
   buildHandoffCard,
@@ -240,6 +245,8 @@ export async function handleSlashCommand(
   }
 
   if (cmd === '/panel' || cmd === '/menu') {
+    const activeModel = chatState.model || config?.agy?.defaultModel || '';
+    const quotaWarning = ctx.usageTracker?.getLowQuotaFooterWarning?.({ model: activeModel }) || '';
     await replyCard(client, {
       messageId,
       card: buildControlPanelCard({
@@ -252,6 +259,7 @@ export async function handleSlashCommand(
         activeParallelCount: activeRuns.size,
         maxConcurrentRuns: config.agy.maxConcurrentRuns || 4,
         panelActionUsage: state.panelActionUsage,
+        quotaWarning,
       }),
     });
     return true;
@@ -422,12 +430,16 @@ export async function handleSlashCommand(
         ? `🧠 仅离开电脑时（空闲 ≥ ${awayMin}m）`
         : '🔕 已关闭';
     const activePending = getActivePendingCommand(chatState);
+    const activeModel = chatState.model || config?.agy?.defaultModel || '';
+    const cachedSnap = ctx.usageTracker?.getCached?.()?.snapshot || null;
+    const compactUsage = formatCompactUsageInline(cachedSnap, { model: activeModel });
     const lines = [
       threadRootId ? `- **所属话题**：\`${threadRootId.slice(0, 12)}\`（独立并行会话）` : '',
       `- **工作目录**：\`${chatState.cwd}\``,
       `- **执行模式**：${modeText}`,
       `- **单轮超时**：\`${formatTimeoutLabel(resolveEffectiveTimeoutSeconds(chatState, config))}\``,
       `- **当前模型**：\`${chatState.model || 'default (随 CLI 配置)'}\``,
+      compactUsage ? `- **账户额度**：${compactUsage}` : '',
       `- **推理强度**：\`${chatState.effort || config.agy.defaultEffort || 'default (随 CLI 配置)'}\``,
       `- **高危命令审批**：${resolveRiskyApprovalEnabled(config) ? '🛡️ 已开启' : '⚪ 已关闭'}`,
       `- **电脑端提醒**：${notifyText}`,
@@ -452,10 +464,64 @@ export async function handleSlashCommand(
       markdown: lines.join('\n'),
       buttonRows: [[
         { label: '⚙️ 打开控制面板', type: 'primary', value: { cmd: 'panel' } },
+        { label: '📊 查看额度', value: { cmd: 'usage', inplace: true } },
         { label: '🧩 命令', value: { cmd: 'skills_menu' } },
         { label: '📋 查看队列', value: { cmd: 'queue_list' } },
       ]],
     });
+    return true;
+  }
+
+  if (cmd === '/usage' || cmd === '/quota') {
+    const forceRefresh = /^(refresh|reload|now|force|-f|刷新)$/i.test(arg);
+    const tracker = ctx.usageTracker || defaultUsageTracker;
+    const currentModel = chatState.model || config?.agy?.defaultModel || '';
+    if (!forceRefresh && tracker.hasFreshCache()) {
+      await replyCard(client, {
+        messageId,
+        card: buildUsageCard({
+          snapshot: tracker.getCached().snapshot,
+          currentModel,
+          fromCache: true,
+        }),
+      });
+      return true;
+    }
+
+    let pendingMsgId = '';
+    try {
+      pendingMsgId = await replyCard(client, {
+        messageId,
+        card: buildCard({
+          title: '⏳ 正在查询账户额度...',
+          template: 'wathet',
+          markdown: '正在查询 Antigravity 5 小时与每周剩余额度（通常需 5~15 秒）...',
+        }),
+      });
+    } catch {
+      pendingMsgId = '';
+    }
+
+    const res = await tracker.getUsage(config, { forceRefresh });
+    const finalCard = buildUsageCard({
+      snapshot: res.snapshot,
+      currentModel,
+      fromCache: res.fromCache,
+      stale: res.stale,
+      error: res.error,
+    });
+    if (pendingMsgId) {
+      const cardForPatch = replyInThread && threadRootId
+        ? stampCardThreadRoot(finalCard, threadRootId)
+        : finalCard;
+      try {
+        await patchCard(client, { messageId: pendingMsgId, card: cardForPatch });
+        return true;
+      } catch {
+        // Fallback to sending a new reply card
+      }
+    }
+    await replyCard(client, { messageId, card: finalCard });
     return true;
   }
 

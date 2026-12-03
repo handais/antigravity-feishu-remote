@@ -506,4 +506,105 @@ describe('Comprehensive security, concurrency, perf & UX audit fixes', () => {
     assert.equal(batchMap.get('desk_alpha_1')?.title, 'Underscore 1');
     assert.equal(batchMap.get('deskXalpha_2')?.title, 'False Like');
   });
+
+  it('filters Feishu CardKit 2.0 fallback stubs from quoted cards and extracts desktop ask_question options', async () => {
+    const { extractInteractiveCardText } = await import('../scripts/lib/media.mjs');
+    const {
+      extractLatestAssistantReply,
+      extractStopReplyPreview,
+      extractTranscriptTurns,
+    } = await import('../scripts/lib/desktop-sessions.mjs');
+
+    // 1. CardKit 2.0 API fallback placeholder filtering
+    const zhStubWithTitle = extractInteractiveCardText({
+      header: { title: { content: '反重力插件位置修正' } },
+      elements: [[{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }]],
+    });
+    assert.ok(zhStubWithTitle.includes('【卡片标题】反重力插件位置修正'));
+    assert.equal(zhStubWithTitle.includes('请升级至最新版本客户端'), false);
+    assert.ok(zhStubWithTitle.includes('非客户端渲染异常'));
+
+    assert.equal(
+      extractInteractiveCardText({
+        elements: [[{ tag: 'text', text: 'Please upgrade to the latest version to view the content.' }]],
+      }),
+      '',
+    );
+
+    const realCardText = extractInteractiveCardText({
+      header: { title: { content: '正常卡片' } },
+      body: { elements: [{ tag: 'markdown', content: '这是真实正文内容' }] },
+    });
+    assert.ok(realCardText.includes('这是真实正文内容'));
+
+    // 2. Desktop ask_question options extraction (stringified JSON & array args, with & without content)
+    const askDir = path.join(env.geminiDir, 'antigravity', 'brain', 'desk_ask_1');
+    const askLogsDir = path.join(askDir, '.system_generated', 'logs');
+    fs.mkdirSync(askLogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(askLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n检查插件位置\n</USER_REQUEST>' }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          content: '请重新确认一下你的偏好：',
+          tool_calls: [{
+            name: 'ask_question',
+            args: {
+              questions: JSON.stringify([{
+                is_multi_select: false,
+                question: 'OpenClaw 内部怎么落地？',
+                options: ['吸收进 workspace-avatar', '保留现状不动'],
+              }]),
+            },
+          }],
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const latestReply = extractLatestAssistantReply(askDir);
+    assert.ok(latestReply?.text.includes('请重新确认一下你的偏好：'));
+    assert.ok(latestReply?.text.includes('OpenClaw 内部怎么落地？'));
+    assert.ok(latestReply?.text.includes('1) 吸收进 workspace-avatar'));
+    assert.ok(latestReply?.text.includes('2) 保留现状不动'));
+
+    const stopPreview = extractStopReplyPreview({
+      transcriptPath: path.join(askLogsDir, 'transcript.jsonl'),
+      maxChars: 300,
+    });
+    assert.ok(stopPreview?.preview.includes('OpenClaw 内部怎么落地？'));
+
+    const turns = extractTranscriptTurns(askDir, { maxTurns: 4, maxCharsPerTurn: 400 });
+    assert.equal(turns.length, 2);
+    assert.ok(turns[1].text.includes('1) 吸收进 workspace-avatar'));
+
+    // Also handles ask_question with empty content and array questions arg
+    const askOnlyDir = path.join(env.geminiDir, 'antigravity', 'brain', 'desk_ask_2');
+    const askOnlyLogs = path.join(askOnlyDir, '.system_generated', 'logs');
+    fs.mkdirSync(askOnlyLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(askOnlyLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        content: '',
+        tool_calls: [{
+          name: 'ask_question',
+          args: {
+            questions: [{
+              is_multi_select: true,
+              question: '需要执行哪些项？',
+              options: ['A 同步', 'B 归档'],
+            }],
+          },
+        }],
+      }) + '\n',
+      'utf8',
+    );
+    const askOnlyReply = extractLatestAssistantReply(askOnlyDir);
+    assert.ok(askOnlyReply?.text.includes('需要执行哪些项？（多选）'));
+    assert.ok(askOnlyReply?.text.includes('1) A 同步'));
+  });
 });

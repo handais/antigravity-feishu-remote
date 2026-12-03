@@ -18,7 +18,12 @@ let scenarioFile;
 let invocationLogFile;
 
 const { loadState, saveState } = await import('../scripts/lib/config.mjs');
-const { createTaskRunner, inspectTranscriptLastTurnError, isConversationNotFoundError } = await import('../scripts/lib/task-runner.mjs');
+const {
+  createTaskRunner,
+  inspectTranscriptLastTurnError,
+  isConversationNotFoundError,
+  isPermissionDeniedError,
+} = await import('../scripts/lib/task-runner.mjs');
 const { handleCardAction } = await import('../scripts/lib/card-actions.mjs');
 
 function waitUntil(predicate, timeoutMs = 5000) {
@@ -650,5 +655,75 @@ if (typeof step.exitCode === 'number') {
     const finalCardJson = JSON.stringify(calls.cardkitUpdates[0].card);
     assert.ok(finalCardJson.includes('已自动重置并完成'));
     assert.ok(finalCardJson.includes('已自动重置失效会话'));
+  });
+
+  it('detects agy 1.5.21 jetski headless auto-denied permission errors and renders mode switch recovery buttons', async () => {
+    const jetskiErr = 'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json';
+    assert.equal(isPermissionDeniedError(jetskiErr), true);
+
+    const headlessConvId = 'conv-jetski-headless-1';
+    const logsDir = path.join(env.geminiDir, 'antigravity-cli', 'brain', headlessConvId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' }),
+        JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR', error: jetskiErr }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    saveState({
+      chats: {
+        oc_jetski_perm: {
+          conversationId: '',
+          cwd: env.workDir,
+          mode: 'accept-edits',
+          model: '',
+          effort: '',
+          recentConversations: [],
+          pendingHandoff: null,
+          originDesktopSession: null,
+          lastTurnArtifacts: null,
+          fullExpiresAt: 0,
+          fullRevertMode: 'auto',
+          lastActiveAt: Date.now(),
+        },
+      },
+      lastP2pChatByOpenId: {},
+    });
+
+    fs.writeFileSync(scenarioFile, JSON.stringify([
+      {
+        type: 'success',
+        conversationId: headlessConvId,
+        response: '',
+        status: 'SUCCESS',
+      },
+    ]));
+
+    const { client, calls } = createMockFeishuClient();
+    const runner = createTaskRunner({
+      client,
+      activeRuns: new Map(),
+      chatQueues: new Map(),
+      lastTaskByChat: new Map(),
+    });
+
+    await runner.executePrompt({
+      text: '你说啥',
+      chatId: 'oc_jetski_perm',
+      openId: 'ou_test_owner',
+      messageId: 'om_jetski_1',
+      config,
+    });
+
+    const permCard = calls.cardkitUpdates[0].card;
+    const permCardJson = JSON.stringify(permCard);
+    assert.equal(permCard.header.template, 'orange');
+    assert.ok(permCard.header.title.content.includes('权限检查处中断'));
+    assert.ok(permCardJson.includes('headless mode cannot prompt'));
+    assert.ok(permCardJson.includes('"cmd":"mode","arg":"auto"'));
+    assert.ok(permCardJson.includes('"cmd":"mode_temp_full"'));
   });
 });

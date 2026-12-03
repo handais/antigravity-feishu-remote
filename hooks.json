@@ -41,5 +41,19 @@
         ]
       }
     ]
+  },
+  "feishu-ask-question-bridge": {
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/pre-tool-ask-question.mjs",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
   }
 }

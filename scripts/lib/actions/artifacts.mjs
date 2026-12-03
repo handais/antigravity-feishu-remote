@@ -16,8 +16,63 @@ import {
   readApprovalRequest,
   tryWriteApprovalDecisionExclusive,
 } from '../command-guard.mjs';
+import {
+  buildAskQuestionCard,
+  readAskRequest,
+  resolveSelectedAnswers,
+  toggleAskSelection,
+  tryWriteAskDecisionExclusive,
+} from '../ask-question-bridge.mjs';
 
 export { isSensitiveFilePath };
+
+function renderResolvedAskResponse(request, existingRecord) {
+  const status = String(existingRecord?.status || 'expired');
+  if (status === 'answered') {
+    return toastCardResponse(
+      'info',
+      '该选择题已提交过',
+      buildAskQuestionCard({
+        request,
+        status: 'answered',
+        answers: existingRecord?.answers,
+        decidedBy: existingRecord?.decidedBy || '',
+      }),
+    );
+  }
+  if (status === 'cancelled') {
+    return toastCardResponse(
+      'info',
+      '已切换为文字回复',
+      buildAskQuestionCard({ request, status: 'cancelled' }),
+    );
+  }
+  return toastCardResponse(
+    'warning',
+    '⏱️ 该选项等待已超时',
+    buildAskQuestionCard({ request, status: 'expired' }),
+  );
+}
+
+function checkAskExpiryResponse(askId, request) {
+  const timeoutMs = Math.max(30, Math.min(280, Number(request.timeoutSeconds || 240))) * 1000;
+  const isPastDeadline = Number(request.createdAt || 0) > 0 && Date.now() > Number(request.createdAt) + timeoutMs;
+  if (!isPastDeadline) return null;
+  const expClaim = tryWriteAskDecisionExclusive(askId, {
+    status: 'expired',
+    answers: [],
+    decidedBy: '',
+  });
+  const resolved = expClaim.written ? expClaim.record : expClaim.existing;
+  if (resolved && resolved.status !== 'expired') {
+    return renderResolvedAskResponse(request, resolved);
+  }
+  return toastCardResponse(
+    'warning',
+    '⏱️ 该选项等待已超时',
+    buildAskQuestionCard({ request, status: 'expired' }),
+  );
+}
 
 export async function handleArtifactAction(actionCtx) {
   const {
@@ -264,6 +319,131 @@ export async function handleArtifactAction(actionCtx) {
       decision === 'allow' ? 'success' : 'warning',
       decision === 'allow' ? '✅ 已批准本次高危命令执行' : '❌ 已拒绝本次高危命令',
       card,
+    );
+  }
+
+  if (cmd === 'ask_pick') {
+    const askId = arg.trim();
+    const qIdx = Number(value?.q);
+    const optIdx = Number(value?.o);
+    if (!askId || !Number.isInteger(qIdx) || !Number.isInteger(optIdx)) {
+      return toastCardResponse('error', '无效的选项参数');
+    }
+    const request = readAskRequest(askId);
+    if (!request) {
+      return toastCardResponse('error', '该选项请求不存在或已过期清理');
+    }
+    const expiredRes = checkAskExpiryResponse(askId, request);
+    if (expiredRes) return expiredRes;
+
+    const updatedReq = toggleAskSelection(askId, qIdx, optIdx);
+    if (!updatedReq) {
+      return toastCardResponse('error', '更新选项失败，请重试或改用文字回复');
+    }
+
+    if (value?.submit) {
+      const resolved = resolveSelectedAnswers(updatedReq);
+      if (!resolved.complete) {
+        return toastCardResponse(
+          'warning',
+          `请先完成第 ${resolved.missingIndex + 1} 题的选择`,
+          buildAskQuestionCard({ request: updatedReq, status: 'pending' }),
+        );
+      }
+      const claim = tryWriteAskDecisionExclusive(askId, {
+        status: 'answered',
+        answers: resolved.answers,
+        decidedBy: openId,
+      });
+      if (!claim.written) {
+        return renderResolvedAskResponse(updatedReq, claim.existing);
+      }
+      return toastCardResponse(
+        'success',
+        '✅ 已提交你的选择，正在继续执行',
+        buildAskQuestionCard({
+          request: updatedReq,
+          status: 'answered',
+          answers: resolved.answers,
+          decidedBy: openId,
+        }),
+      );
+    }
+
+    const chosenLabel = updatedReq.questions?.[qIdx]?.options?.[optIdx] || '';
+    const isNowSelected = Array.isArray(updatedReq.selected?.[String(qIdx)]) &&
+      updatedReq.selected[String(qIdx)].includes(optIdx);
+    return toastCardResponse(
+      'info',
+      isNowSelected ? `已勾选：${chosenLabel.slice(0, 18)}` : `已取消：${chosenLabel.slice(0, 18)}`,
+      buildAskQuestionCard({ request: updatedReq, status: 'pending' }),
+    );
+  }
+
+  if (cmd === 'ask_submit') {
+    const askId = arg.trim();
+    if (!askId) {
+      return toastCardResponse('error', '无效的提交参数');
+    }
+    const request = readAskRequest(askId);
+    if (!request) {
+      return toastCardResponse('error', '该选项请求不存在或已过期清理');
+    }
+    const expiredRes = checkAskExpiryResponse(askId, request);
+    if (expiredRes) return expiredRes;
+
+    const resolved = resolveSelectedAnswers(request);
+    if (!resolved.complete) {
+      return toastCardResponse(
+        'warning',
+        `请先完成第 ${resolved.missingIndex + 1} 题的选择`,
+        buildAskQuestionCard({ request, status: 'pending' }),
+      );
+    }
+    const claim = tryWriteAskDecisionExclusive(askId, {
+      status: 'answered',
+      answers: resolved.answers,
+      decidedBy: openId,
+    });
+    if (!claim.written) {
+      return renderResolvedAskResponse(request, claim.existing);
+    }
+    return toastCardResponse(
+      'success',
+      '✅ 已提交全部选择，正在继续执行',
+      buildAskQuestionCard({
+        request,
+        status: 'answered',
+        answers: resolved.answers,
+        decidedBy: openId,
+      }),
+    );
+  }
+
+  if (cmd === 'ask_cancel') {
+    const askId = arg.trim();
+    if (!askId) {
+      return toastCardResponse('error', '无效的取消参数');
+    }
+    const request = readAskRequest(askId);
+    if (!request) {
+      return toastCardResponse('error', '该选项请求不存在或已过期清理');
+    }
+    const expiredRes = checkAskExpiryResponse(askId, request);
+    if (expiredRes) return expiredRes;
+
+    const claim = tryWriteAskDecisionExclusive(askId, {
+      status: 'cancelled',
+      answers: [],
+      decidedBy: openId,
+    });
+    if (!claim.written) {
+      return renderResolvedAskResponse(request, claim.existing);
+    }
+    return toastCardResponse(
+      'info',
+      '💬 已切换为文字回复',
+      buildAskQuestionCard({ request, status: 'cancelled' }),
     );
   }
 

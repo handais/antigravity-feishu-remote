@@ -12,6 +12,7 @@ import {
 const env = createTestEnv('feishu-hooks-stop-');
 const { getApprovalsDir, getPluginRoot, saveState } = await import('../scripts/lib/config.mjs');
 const { writeApprovalDecision } = await import('../scripts/lib/command-guard.mjs');
+const { tryWriteAskDecisionExclusive } = await import('../scripts/lib/ask-question-bridge.mjs');
 const pluginRoot = getPluginRoot();
 
 function runHookSubprocess(scriptRel, { extraEnv = {}, stdinData = '' } = {}) {
@@ -330,5 +331,134 @@ describe('Stop hook & PreToolUse hook subprocess contracts', () => {
     assert.ok(foundReqId2);
     await new Promise((r) => denyChild.once('close', r));
     assert.equal(JSON.parse(denyOut).decision, 'deny');
+  });
+
+  it('pre-tool-ask-question.mjs passes through outside bridge child, handles answered click, times out safely, and stop-notify attaches 1-tap desktop_ask_answer buttons', async () => {
+    // 1. Outside bridge child -> strictly empty stdout
+    const nonBridge = await runHookSubprocess('scripts/pre-tool-ask-question.mjs', {
+      extraEnv: { FEISHU_REMOTE_BRIDGE_CHILD: '0' },
+      stdinData: JSON.stringify({
+        toolCall: { name: 'ask_question', args: { questions: [{ question: 'Pick?', options: ['A', 'B'] }] } },
+      }),
+    });
+    assert.equal(nonBridge.code, 0);
+    assert.equal(nonBridge.stdout, '');
+
+    // 2. Inside bridge child -> captures card, awaits decision, returns formatted answer reason
+    const captureAsk = path.join(env.root, 'ask-card.json');
+    const existing = new Set(
+      fs.existsSync(getApprovalsDir())
+        ? fs.readdirSync(getApprovalsDir()).filter((n) => n.endsWith('.req.json'))
+        : [],
+    );
+
+    const askChild = spawn(process.execPath, [path.join(pluginRoot, 'scripts', 'pre-tool-ask-question.mjs')], {
+      env: {
+        ...process.env,
+        FEISHU_REMOTE_BRIDGE_CHILD: '1',
+        FEISHU_REMOTE_TEST_CAPTURE_CARD_FILE: captureAsk,
+        FEISHU_REMOTE_TEST_ASK_TIMEOUT_MS: '3000',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let askOut = '';
+    askChild.stdout.on('data', (d) => { askOut += d.toString('utf8'); });
+    askChild.stdin.write(JSON.stringify({
+      toolCall: {
+        name: 'ask_question',
+        args: {
+          questions: [{ question: 'Pick color?', options: ['Red', 'Blue'], is_multi_select: false }],
+        },
+      },
+      cwd: env.workDir,
+    }));
+    askChild.stdin.end();
+
+    const deadline = Date.now() + 2500;
+    let askReqId = '';
+    while (Date.now() < deadline) {
+      if (fs.existsSync(getApprovalsDir())) {
+        const nextFile = fs.readdirSync(getApprovalsDir()).find((n) => n.startsWith('ask-') && n.endsWith('.req.json') && !existing.has(n));
+        if (nextFile) {
+          askReqId = nextFile.replace(/\.req\.json$/, '');
+          tryWriteAskDecisionExclusive(askReqId, {
+            status: 'answered',
+            answers: [{ question: 'Pick color?', selectedOptions: ['Blue'] }],
+            decidedBy: 'ou_test_owner',
+          });
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(askReqId, 'Ask request file should have been created');
+    await new Promise((r) => askChild.once('close', r));
+
+    const parsedOut = JSON.parse(askOut);
+    assert.equal(parsedOut.decision, 'deny');
+    assert.ok(parsedOut.reason.includes('Feishu Interactive Question Answered'));
+    assert.ok(parsedOut.reason.includes('A1: Blue'));
+
+    const capturedAsk = JSON.parse(fs.readFileSync(captureAsk, 'utf8'));
+    assert.equal(capturedAsk.card.header.title.content, '❓ 请选择确认');
+    assert.ok(JSON.stringify(capturedAsk.card).includes('"cmd":"ask_pick"'));
+    assert.ok(JSON.stringify(capturedAsk.card).includes('"cmd":"ask_cancel"'));
+
+    // 3. Timeout case -> safe timeout message (never treats timeout as consent)
+    const timeoutRes = await runHookSubprocess('scripts/pre-tool-ask-question.mjs', {
+      extraEnv: {
+        FEISHU_REMOTE_BRIDGE_CHILD: '1',
+        FEISHU_REMOTE_TEST_ASK_SKIP_SEND: '1',
+        FEISHU_REMOTE_TEST_ASK_TIMEOUT_MS: '120',
+      },
+      stdinData: JSON.stringify({
+        toolCall: {
+          name: 'ask_question',
+          args: { questions: [{ question: 'Continue?', options: ['Yes', 'No'] }] },
+        },
+      }),
+    });
+    const parsedTimeout = JSON.parse(timeoutRes.stdout);
+    assert.equal(parsedTimeout.decision, 'deny');
+    assert.ok(parsedTimeout.reason.includes('Timed Out'));
+
+    // 4. stop-notify.mjs attaches 1-tap desktop_ask_answer buttons when desktop transcript ends on ask_question
+    const askTranscriptDir = path.join(env.root, 'desk-stop-ask');
+    fs.mkdirSync(askTranscriptDir, { recursive: true });
+    const askTranscriptPath = path.join(askTranscriptDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      askTranscriptPath,
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        content: '请选择处理方式：',
+        tool_calls: [{
+          name: 'ask_question',
+          args: {
+            questions: [{ question: '怎么处理健康插件？', options: ['同步后移除', '保留现状'] }],
+          },
+        }],
+      }) + '\n',
+      'utf8',
+    );
+    const captureStopAsk = path.join(env.root, 'stop-ask-capture.json');
+    const stopRes = await runHookSubprocess('scripts/stop-notify.mjs', {
+      extraEnv: {
+        FEISHU_REMOTE_TEST_CAPTURE_CARD_FILE: captureStopAsk,
+        FEISHU_REMOTE_TEST_IDLE_SECONDS: '999',
+      },
+      stdinData: JSON.stringify({
+        conversationId: 'desk-stop-ask-1',
+        cwd: env.workDir,
+        reason: 'USER_PROMPT',
+        transcriptPath: askTranscriptPath,
+      }),
+    });
+    assert.equal(stopRes.code, 0);
+    const capturedStop = JSON.parse(fs.readFileSync(captureStopAsk, 'utf8'));
+    const stopJson = JSON.stringify(capturedStop.card);
+    assert.ok(stopJson.includes('"cmd":"desktop_ask_answer"'));
+    assert.ok(stopJson.includes('选1并接管'));
+    assert.ok(stopJson.includes('选2并接管'));
   });
 });

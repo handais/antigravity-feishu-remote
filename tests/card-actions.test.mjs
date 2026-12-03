@@ -30,6 +30,7 @@ const { isSensitiveFilePath } = await import('../scripts/lib/actions/artifacts.m
 const { buildHandoffCard, readMobileSession, writeHandoffSnapshot } = await import('../scripts/lib/mobile-handoff.mjs');
 const { maintainRuntimeStorage } = await import('../scripts/lib/media.mjs');
 const { createBackupSnapshot, getBackupsDir, getPendingRestartPath, runPreflightCheckAsync } = await import('../scripts/lib/self-ops.mjs');
+const { createAskRequest, readAskDecision, buildAskQuestionCard } = await import('../scripts/lib/ask-question-bridge.mjs');
 const { handleBotMenuEvent, handleCardAction } = await import('../scripts/lib/card-actions.mjs');
 
 describe('card-actions & bot-menu across all 5 action submodules', () => {
@@ -1402,5 +1403,178 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     assert.equal(notice.previousVersion, '1.1.0');
     assert.equal(notice.newVersion, '1.2.0');
     fs.rmSync(getPendingRestartPath(), { force: true });
+  });
+
+  it('handles ask_pick (single-tap & multi-select), ask_submit, ask_cancel, and desktop_ask_answer takeover', async () => {
+    const assertColsOk = (card) => {
+      for (const el of card?.body?.elements || []) {
+        if (el.tag === 'column_set') {
+          assert.ok(el.columns.length <= 5, `column_set exceeded 5 columns: ${el.columns.length}`);
+        }
+      }
+    };
+
+    const { client } = createMockFeishuClient();
+    const enqueuedPrompts = [];
+    const ctx = createBridgeContext({
+      client,
+      runner: {
+        getQueueForChat: () => [],
+        totalQueuedCount: () => 0,
+        enqueueOrExecutePrompt: async (args) => { enqueuedPrompts.push(args); },
+        executePrompt: async () => {},
+      },
+    });
+
+    // 1. Single-question single-select 1-tap ask_pick
+    const singleReq = createAskRequest({
+      questions: [{ question: '选择部署方式？', options: ['同步吸收', '保留原目录'], is_multi_select: false }],
+      chatId: 'oc_ask_1',
+      openId: 'ou_test_owner',
+    });
+    assertColsOk(buildAskQuestionCard({ request: singleReq, status: 'pending' }));
+
+    const oneTapRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_pick', arg: singleReq.id, q: 0, o: 1, submit: true, inplace: true }, 'ou_test_owner', 'oc_ask_1'),
+    );
+    assert.equal(oneTapRes.toast?.type, 'success');
+    assert.equal(oneTapRes.card?.data?.header?.title?.content, '✅ 已提交你的选择');
+    assertColsOk(oneTapRes.card?.data);
+    assert.equal(readAskDecision(singleReq.id)?.status, 'answered');
+    assert.deepEqual(readAskDecision(singleReq.id)?.answers?.[0]?.selectedOptions, ['保留原目录']);
+
+    // Duplicate click after answered stays idempotent
+    const dupRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_pick', arg: singleReq.id, q: 0, o: 0, submit: true, inplace: true }, 'ou_test_owner', 'oc_ask_1'),
+    );
+    assert.equal(dupRes.toast?.type, 'info');
+
+    // 2. Multi-question / multi-select toggle + validation + submit
+    const multiReq = createAskRequest({
+      questions: [
+        { question: '需要执行哪些步骤？', options: ['检查差异', '迁移配置', '删除旧目录'], is_multi_select: true },
+        { question: '目标位置？', options: ['workspace-avatar', '独立插件'], is_multi_select: false },
+      ],
+      chatId: 'oc_ask_2',
+      openId: 'ou_test_owner',
+    });
+    assertColsOk(buildAskQuestionCard({ request: multiReq, status: 'pending' }));
+
+    const pick1 = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_pick', arg: multiReq.id, q: 0, o: 0, inplace: true }, 'ou_test_owner', 'oc_ask_2'),
+    );
+    assert.equal(pick1.toast?.type, 'info');
+    await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_pick', arg: multiReq.id, q: 0, o: 1, inplace: true }, 'ou_test_owner', 'oc_ask_2'),
+    );
+    // Incomplete submit (Q2 unanswered) warns without closing
+    const incompleteSubmit = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_submit', arg: multiReq.id, inplace: true }, 'ou_test_owner', 'oc_ask_2'),
+    );
+    assert.equal(incompleteSubmit.toast?.type, 'warning');
+    assert.equal(readAskDecision(multiReq.id), null);
+
+    // Answer Q2 and submit
+    await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_pick', arg: multiReq.id, q: 1, o: 0, inplace: true }, 'ou_test_owner', 'oc_ask_2'),
+    );
+    const completeSubmit = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_submit', arg: multiReq.id, inplace: true }, 'ou_test_owner', 'oc_ask_2'),
+    );
+    assert.equal(completeSubmit.toast?.type, 'success');
+    const multiDec = readAskDecision(multiReq.id);
+    assert.equal(multiDec?.status, 'answered');
+    assert.deepEqual(multiDec?.answers?.[0]?.selectedOptions, ['检查差异', '迁移配置']);
+    assert.deepEqual(multiDec?.answers?.[1]?.selectedOptions, ['workspace-avatar']);
+
+    // 3. Cancel switches cleanly to plain-text mode
+    const cancelReq = createAskRequest({
+      questions: [{ question: '要跳过吗？', options: ['是', '否'] }],
+      chatId: 'oc_ask_3',
+      openId: 'ou_test_owner',
+    });
+    const cancelRes = await handleCardAction(
+      ctx,
+      makeEvent({ cmd: 'ask_cancel', arg: cancelReq.id, inplace: true }, 'ou_test_owner', 'oc_ask_3'),
+    );
+    assert.equal(cancelRes.toast?.type, 'info');
+    assert.equal(cancelRes.card?.data?.header?.title?.content, '💬 已切换为文字回复');
+    assert.equal(readAskDecision(cancelReq.id)?.status, 'cancelled');
+
+    // 4. desktop_ask_answer takes over desktop session and enqueues chosen option prompt
+    seedFakeGeminiStores(env.geminiDir, {
+      desktopRows: [
+        {
+          id: 'desk-ask-sess',
+          title: '插件归属确认',
+          preview: '请选择方案',
+          stepCount: 5,
+          modified: new Date().toISOString(),
+          workspaces: JSON.stringify([`file://${env.workDir}`]),
+        },
+      ],
+      transcripts: {
+        'desk-ask-sess': {
+          source: 'desktop',
+          compact: [
+            { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n检查插件位置\n</USER_REQUEST>' },
+            {
+              step_index: 2,
+              type: 'PLANNER_RESPONSE',
+              content: '请确认处理方案：',
+              tool_calls: [{
+                name: 'ask_question',
+                args: {
+                  questions: JSON.stringify([{
+                    question: '怎么处理健康插件？',
+                    options: ['同步吸收进 OpenClaw', '仅从 Antigravity 移除'],
+                  }]),
+                },
+              }],
+            },
+          ],
+          full: [
+            { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n检查插件位置\n</USER_REQUEST>' },
+            {
+              step_index: 2,
+              type: 'PLANNER_RESPONSE',
+              content: '请确认处理方案：',
+              tool_calls: [{
+                name: 'ask_question',
+                args: {
+                  questions: JSON.stringify([{
+                    question: '怎么处理健康插件？',
+                    options: ['同步吸收进 OpenClaw', '仅从 Antigravity 移除'],
+                  }]),
+                },
+              }],
+            },
+          ],
+        },
+      },
+    });
+
+    const desktopPickRes = await handleCardAction(
+      ctx,
+      {
+        operator: { open_id: 'ou_test_owner' },
+        context: { open_chat_id: 'oc_desk_ask', open_message_id: 'om_desk_ask_card' },
+        action: {
+          value: { cmd: 'desktop_ask_answer', arg: 'desk-ask-sess', cwd: env.workDir, q: 0, o: 1 },
+        },
+      },
+    );
+    assert.equal(desktopPickRes.toast?.type, 'success');
+    assert.equal(desktopPickRes.card?.data?.header?.title?.content, '✅ 已选定选项并接管继续');
+    assert.equal(enqueuedPrompts.length, 1);
+    assert.ok(enqueuedPrompts[0].text.includes('仅从 Antigravity 移除'));
+    assert.equal(loadState().chats.oc_desk_ask?.originDesktopSession?.id, 'desk-ask-sess');
   });
 });

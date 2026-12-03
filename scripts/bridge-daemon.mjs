@@ -39,6 +39,7 @@ import {
   toastCardResponse,
 } from './lib/bridge-helpers.mjs';
 import { createTaskRunner } from './lib/task-runner.mjs';
+import { createUsageTracker } from './lib/agy-usage.mjs';
 import { handleSlashCommand } from './lib/slash-commands.mjs';
 import { handleBotMenuEvent, handleCardAction } from './lib/card-actions.mjs';
 
@@ -168,12 +169,15 @@ function stopWsForRestart() {
   }
 }
 
+const usageTracker = createUsageTracker();
+
 const runner = createTaskRunner({
   client,
   activeRuns,
   chatQueues,
   lastTaskByChat,
   recordCardThread,
+  usageTracker,
 });
 
 const ctx = {
@@ -187,6 +191,7 @@ const ctx = {
   chatModeCache,
   recordCardThread,
   runner,
+  usageTracker,
   stopWsForRestart,
 };
 
@@ -358,10 +363,11 @@ async function handleIncomingMessage(rawEvent) {
 
   let quoted = null;
   if (message.parent_id) {
+    const chatRow = loadState().chats?.[runKey];
     const isPlainTopicFollowup =
       isTopicThread &&
       message.parent_id === threadRootId &&
-      Boolean(loadState().chats?.[runKey]?.conversationId);
+      Boolean(chatRow?.conversationId || chatRow?.pendingHandoff || chatRow?.originDesktopSession);
     if (!isPlainTopicFollowup) {
       try {
         quoted = await fetchQuotedMessageContext(client, {
@@ -623,6 +629,14 @@ wsClient.start({ eventDispatcher: dispatcher }).catch((err) => {
   console.error('[feishu-remote] WSClient fatal error:', err);
   process.exit(1);
 });
+
+setTimeout(() => {
+  try {
+    void usageTracker.refreshInBackground(loadConfig());
+  } catch {
+    // Ignore warmup errors
+  }
+}, 4000).unref();
 
 setTimeout(() => {
   const notice = consumePendingRestartNotice();

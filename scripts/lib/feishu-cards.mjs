@@ -6,6 +6,13 @@ import {
   resolveRiskyApprovalEnabled,
   resolveStopNotifyMode,
 } from './config.mjs';
+import {
+  DEFAULT_CRITICAL_QUOTA_THRESHOLD,
+  DEFAULT_LOW_QUOTA_THRESHOLD,
+  formatQuotaBar,
+  formatResetCountdown,
+  resolveUsageGroupForModel,
+} from './agy-usage.mjs';
 
 export function sanitizeForFeishuMarkdown(text) {
   if (!text) return '';
@@ -435,6 +442,7 @@ const TRACKED_DIRECT_PANEL_CMDS = new Set([
   'guard_toggle',
   'scopes',
   'ops',
+  'usage',
   'skills_menu',
 ]);
 
@@ -545,6 +553,7 @@ export function buildFrequentPanelButtons({
     },
     scopes: { label: '🔐 应用权限', value: { cmd: 'scopes', inplace: true } },
     ops: { label: '⏪ 快照回滚', value: { cmd: 'ops', inplace: true } },
+    usage: { label: '📊 账户额度', value: { cmd: 'usage', inplace: true } },
   };
 
   return Object.entries(panelActionUsage)
@@ -643,6 +652,7 @@ export function buildControlPanelCard({
   activeParallelCount = 0,
   maxConcurrentRuns = 4,
   panelActionUsage = null,
+  quotaWarning = '',
 }) {
   const cwd = chatState?.cwd || config?.agy?.defaultCwd || os.homedir();
   const mode = chatState?.mode || config?.agy?.defaultMode || 'auto';
@@ -686,6 +696,7 @@ export function buildControlPanelCard({
     `- **工作目录**：\`${cwd}\``,
     `- **执行模式**：${modeDisplay}`,
     `- **当前模型**：\`${model || 'default (随 CLI 配置)'}\``,
+    quotaWarning ? `- **额度预警**：${quotaWarning}` : '',
     `- **推理强度**：\`${effort || 'default (随 CLI 配置)'}\``,
     `- **电脑端提醒**：${notifyLabel}`,
     `- **当前会话**：\`${convId ? convId.slice(0, 8) : '(未开始，下条消息新建)'}\`${originSuffix}`,
@@ -927,6 +938,7 @@ export function buildSystemSettingsCard({
         title: '⚙️ 运维与控制',
         divider: true,
         rows: [[
+          { label: '📊 账户额度', value: { cmd: 'usage', inplace: true } },
           { label: '⬆️ 检查更新', value: { cmd: 'update_check', inplace: true } },
           { label: '♻️ 安全重启', value: { cmd: 'safe_restart', inplace: true } },
           { label: '⏪ 快照与回滚', value: { cmd: 'ops', inplace: true } },
@@ -958,7 +970,7 @@ export function buildPanelHelpCard() {
     '- `🤖 自动` / `📖 只读`：智能平衡自动执行，或只分析规划不改任何文件',
     '- `⚡ 30m全权` / `⚡ 常驻全权`：放开 Shell / MCP 执行权限（30m全权到期后自动降权）',
     '- `🧠 模型` / `🎛️ 强度`：切换当前会话使用的模型与推理深度',
-    '- `🛠️ 设置`：集中管理高危命令审批、桌面完成提醒、单轮超时、应用权限自检、检查更新、安全重启与快照回滚',
+    '- `🛠️ 设置`：集中管理高危命令审批、桌面完成提醒、单轮超时、应用权限自检、📊 账户额度（`/usage`）、检查更新、安全重启与快照回滚',
     '- `🔄 刷新`：立即同步最新运行状态、目录与队列计数',
   ].join('\n');
 
@@ -2403,5 +2415,98 @@ export function buildTasksCard({
     markdown: lines.join('\n'),
     buttonRows: [filterRow, ...chunkButtons(actionButtons, 2)],
     footer: '支持 /tasks add 标题 | 说明 新建待办；直接发或引用任务卡片也可触发执行',
+  });
+}
+
+/**
+ * Render the account quota usage card for `/usage` and panel actions.
+ */
+export function buildUsageCard({
+  snapshot = null,
+  currentModel = '',
+  fromCache = false,
+  stale = false,
+  error = '',
+  now = Date.now(),
+} = {}) {
+  if (!snapshot) {
+    const errText = sanitizeForFeishuMarkdown(error || '未知错误');
+    return buildCard({
+      title: '❌ 查询账户额度失败',
+      template: 'red',
+      markdown: [
+        `错误信息：\`${errText}\``,
+        '',
+        '可能原因：网络连接瞬时波动或代理不可达，可点击下方「🔄 重试查询」。',
+      ].join('\n'),
+      buttonRows: [[
+        { label: '🔄 重试查询', type: 'primary', value: { cmd: 'usage', arg: 'refresh', inplace: true } },
+        { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } },
+      ]],
+    });
+  }
+
+  const activeGroup = resolveUsageGroupForModel(snapshot, currentModel);
+  const activeBuckets = (activeGroup?.buckets || []).filter((b) => !b.resetAtMs || b.resetAtMs > now);
+  const minFraction = activeBuckets.length > 0
+    ? Math.min(...activeBuckets.map((b) => b.remainingFraction))
+    : 1;
+
+  let template = 'blue';
+  if (minFraction <= DEFAULT_CRITICAL_QUOTA_THRESHOLD) {
+    template = 'red';
+  } else if (minFraction <= DEFAULT_LOW_QUOTA_THRESHOLD || stale) {
+    template = 'orange';
+  }
+
+  const lines = [];
+  if (stale && error) {
+    lines.push(`> ⚠️ 实时刷新失败（${sanitizeForFeishuMarkdown(error)}），以下展示缓存数据`, '');
+  }
+  lines.push(
+    `- **当前模型**：\`${currentModel || 'default (随 CLI 配置)'}\`${activeGroup ? `（归属 **${activeGroup.name}**）` : ''}`,
+  );
+
+  for (const group of snapshot.groups || []) {
+    const isCurrent = Boolean(activeGroup && group.key === activeGroup.key);
+    lines.push('', `**${group.name}**${isCurrent ? '（当前使用）' : ''}`);
+    for (const b of group.buckets || []) {
+      const label = b.window === '5h'
+        ? '5 小时余量'
+        : b.window === 'weekly'
+          ? '每周余量'
+          : b.name;
+      const isReset = Boolean(b.resetAtMs && b.resetAtMs <= now);
+      let warnBadge = '';
+      if (!isReset && b.remainingFraction <= DEFAULT_CRITICAL_QUOTA_THRESHOLD) {
+        warnBadge = ' 🚨';
+      } else if (!isReset && b.remainingFraction <= DEFAULT_LOW_QUOTA_THRESHOLD) {
+        warnBadge = ' ⚠️';
+      }
+      const countdown = formatResetCountdown(b.resetAtMs, now);
+      const resetSuffix = countdown
+        ? ` · ${countdown}`
+        : b.remainingPercent >= 100
+          ? ' · 满额'
+          : '';
+      lines.push(`- ${label}：\`${formatQuotaBar(b.remainingFraction)}\` **${b.remainingPercent}%**${warnBadge}${resetSuffix}`);
+    }
+  }
+
+  const ageMs = snapshot.fetchedAt ? Math.max(0, now - Number(snapshot.fetchedAt)) : 0;
+  const ageMin = Math.floor(ageMs / 60_000);
+  const ageLabel = ageMin < 1 ? '刚刚' : `${ageMin} 分钟前`;
+  const sourceLabel = fromCache ? '（缓存）' : '（实时）';
+
+  return buildCard({
+    title: '📊 Antigravity 账户额度',
+    template,
+    markdown: lines.join('\n'),
+    buttonRows: [[
+      { label: '🔄 刷新额度', type: 'primary', value: { cmd: 'usage', arg: 'refresh', inplace: true } },
+      { label: '🧠 切换模型', value: { cmd: 'models', inplace: true } },
+      { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } },
+    ]],
+    footer: `更新于 ${ageLabel}${sourceLabel} · 页脚仅在当前分组余量 ≤ 20% 时自动预警`,
   });
 }

@@ -19,11 +19,13 @@ import {
   buildQueueListCard,
   buildScopesCard,
   buildTasksCard,
+  buildUsageCard,
   getActivePendingCommand,
   patchCard,
   recordPanelActionUsage,
   stampCardThreadRoot,
 } from './feishu-api.mjs';
+import { defaultUsageTracker } from './agy-usage.mjs';
 import { listDesktopSessions } from './desktop-sessions.mjs';
 import { queryAppScopes } from './feishu-docs.mjs';
 import {
@@ -300,6 +302,9 @@ export async function handleCardAction(ctx, rawEvent) {
     activeParallelCount: activeRuns.size,
     maxConcurrentRuns: config.agy.maxConcurrentRuns || 4,
     panelActionUsage: state.panelActionUsage,
+    quotaWarning: ctx.usageTracker?.getLowQuotaFooterWarning?.({
+      model: chatState.model || config?.agy?.defaultModel || '',
+    }) || '',
   });
 
   const actionCtx = {
@@ -396,6 +401,9 @@ export async function handleBotMenuEvent(ctx, rawEvent) {
     uptimeText: formatUptime(Date.now() - startedAt),
     queueLength: runner.getQueueForChat(stateKey).length,
     panelActionUsage: state.panelActionUsage,
+    quotaWarning: ctx.usageTracker?.getLowQuotaFooterWarning?.({
+      model: chatState.model || config?.agy?.defaultModel || '',
+    }) || '',
   }));
 
   if (key === 'panel' || key === 'status' || key === 'control' || key === 'control_panel') {
@@ -405,6 +413,20 @@ export async function handleBotMenuEvent(ctx, rawEvent) {
 
   if (key === 'ops' || key === 'backups' || key === 'rollback') {
     await sendToTarget(buildCurrentOpsCard({ bootCodeHash, isRunning: anyBusy() }));
+    return;
+  }
+
+  if (key === 'usage' || key === 'quota') {
+    const tracker = ctx.usageTracker || defaultUsageTracker;
+    const currentModel = chatState.model || config?.agy?.defaultModel || '';
+    const res = await tracker.getUsage(config);
+    await sendToTarget(buildUsageCard({
+      snapshot: res.snapshot,
+      currentModel,
+      fromCache: res.fromCache,
+      stale: res.stale,
+      error: res.error,
+    }));
     return;
   }
 

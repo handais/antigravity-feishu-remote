@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { normalizeAskQuestions } from './ask-question-bridge.mjs';
 
 const MAX_FULL_TRANSCRIPT_BYTES = 4 * 1024 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 1536 * 1024;
@@ -266,6 +267,30 @@ function cleanAssistantContent(raw) {
     .trim();
 }
 
+function extractAskQuestionsFromToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return [];
+  const extracted = [];
+  for (const tc of toolCalls) {
+    if (String(tc?.name || '').trim() !== 'ask_question') continue;
+    extracted.push(...normalizeAskQuestions(tc?.args?.questions));
+  }
+  return extracted;
+}
+
+function formatAskQuestionToolCalls(toolCalls) {
+  const questions = extractAskQuestionsFromToolCalls(toolCalls);
+  if (questions.length === 0) return '';
+  const blocks = questions.map((q, qIdx) => {
+    const multiTag = q.isMultiSelect ? '（多选）' : '';
+    const lines = [`${qIdx + 1}. ${q.question}${multiTag}`];
+    q.options.forEach((optText, optIdx) => {
+      lines.push(`   - ${optIdx + 1}) ${optText}`);
+    });
+    return lines.join('\n');
+  });
+  return `**待确认问题：**\n${blocks.join('\n')}`;
+}
+
 function readTranscriptText(transcriptPath) {
   const stat = fs.statSync(transcriptPath);
   if (stat.size <= MAX_FULL_TRANSCRIPT_BYTES) {
@@ -306,15 +331,10 @@ function resolveTranscriptPaths(brainDir) {
   return { fullPath, compactPath };
 }
 
-/**
- * Extract the latest non-empty assistant Markdown reply from transcript_full.jsonl (preferred) or transcript.jsonl.
- * Also accepts a direct `.jsonl` file path.
- */
-export function extractLatestAssistantReply(brainDirOrFile, { maxChars = 28000 } = {}) {
+function resolveTranscriptCandidates(brainDirOrFile) {
   const inputPath = String(brainDirOrFile || '').trim();
-  if (!inputPath) return null;
-
-  let candidates = [];
+  if (!inputPath) return [];
+  const candidates = [];
   if (inputPath.endsWith('.jsonl')) {
     try {
       if (fs.existsSync(inputPath) && fs.statSync(inputPath).isFile()) {
@@ -325,12 +345,58 @@ export function extractLatestAssistantReply(brainDirOrFile, { maxChars = 28000 }
         }
       }
     } catch {
-      candidates = [];
+      return [];
     }
-  } else {
-    const { fullPath, compactPath } = resolveTranscriptPaths(inputPath);
-    candidates = [fullPath, compactPath].filter(Boolean);
+    return candidates;
   }
+  const { fullPath, compactPath } = resolveTranscriptPaths(inputPath);
+  return [fullPath, compactPath].filter(Boolean);
+}
+
+/**
+ * Extract normalized `ask_question` questions ONLY if the latest PLANNER_RESPONSE calls `ask_question`.
+ */
+export function extractLatestAskQuestion(brainDirOrFile) {
+  const candidates = resolveTranscriptCandidates(brainDirOrFile);
+  if (candidates.length === 0) return null;
+
+  for (const filePath of candidates) {
+    let rawText = '';
+    try {
+      rawText = readTranscriptText(filePath);
+    } catch {
+      continue;
+    }
+
+    let latestPlanner = null;
+    for (const line of rawText.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let entry;
+      try {
+        entry = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (entry?.type === 'PLANNER_RESPONSE') {
+        latestPlanner = entry;
+      }
+    }
+
+    if (!latestPlanner) continue;
+    const questions = extractAskQuestionsFromToolCalls(latestPlanner.tool_calls);
+    return questions.length > 0 ? questions : null;
+  }
+
+  return null;
+}
+
+/**
+ * Extract the latest non-empty assistant Markdown reply from transcript_full.jsonl (preferred) or transcript.jsonl.
+ * Also accepts a direct `.jsonl` file path.
+ */
+export function extractLatestAssistantReply(brainDirOrFile, { maxChars = 28000 } = {}) {
+  const candidates = resolveTranscriptCandidates(brainDirOrFile);
   if (candidates.length === 0) return null;
 
   for (const filePath of candidates) {
@@ -342,6 +408,7 @@ export function extractLatestAssistantReply(brainDirOrFile, { maxChars = 28000 }
     }
 
     let latestEntry = null;
+    let latestCombinedText = '';
     for (const line of rawText.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -352,13 +419,17 @@ export function extractLatestAssistantReply(brainDirOrFile, { maxChars = 28000 }
         continue;
       }
       if (entry?.type !== 'PLANNER_RESPONSE') continue;
-      if (typeof entry?.content !== 'string' || !entry.content.trim()) continue;
+      const contentTrimmed = typeof entry?.content === 'string' ? entry.content.replace(/\r\n/g, '\n').trim() : '';
+      const askBlock = formatAskQuestionToolCalls(entry?.tool_calls);
+      const combined = [contentTrimmed, askBlock].filter(Boolean).join('\n\n');
+      if (!combined) continue;
       latestEntry = entry;
+      latestCombinedText = combined;
     }
 
     if (!latestEntry) continue;
 
-    const cleaned = latestEntry.content.replace(/\r\n/g, '\n').trim();
+    const cleaned = latestCombinedText;
     const totalChars = cleaned.length;
     const limit = Math.max(100, Number(maxChars) || 28000);
     const truncated = totalChars > limit;
@@ -448,7 +519,12 @@ export function extractTranscriptTurns(brainDir, { maxTurns = 6, maxCharsPerTurn
     const cleaned =
       type === 'USER_INPUT'
         ? cleanUserInputContent(entry.content)
-        : cleanAssistantContent(entry.content);
+        : [
+            cleanAssistantContent(entry.content),
+            formatAskQuestionToolCalls(entry.tool_calls),
+          ]
+            .filter(Boolean)
+            .join('\n');
     if (!cleaned) continue;
 
     const truncated =

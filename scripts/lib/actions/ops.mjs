@@ -7,7 +7,9 @@ import {
   buildScopesCard,
   buildSystemSettingsCard,
   buildTimeoutCard,
+  buildUsageCard,
 } from '../feishu-api.mjs';
+import { defaultUsageTracker } from '../agy-usage.mjs';
 import { applyPendingAppScopes, queryAppScopes } from '../feishu-docs.mjs';
 import {
   checkPluginUpdateAsync,
@@ -75,6 +77,41 @@ export async function handleOpsAction(actionCtx) {
       console.error('[feishu-remote] send system settings card error:', err.message);
     });
     return toastCardResponse('info', '已打开设置');
+  }
+
+  if (cmd === 'usage' || cmd === 'quota') {
+    const forceRefresh = /^(refresh|reload|now|force|-f|刷新)$/i.test(arg);
+    const tracker = actionCtx.ctx?.usageTracker || defaultUsageTracker;
+    const currentModel = chatState.model || config?.agy?.defaultModel || '';
+    return wrapSlow('📊 正在查询账户额度（约 5~15 秒）...', async () => {
+      const res = await tracker.getUsage(config, { forceRefresh });
+      const card = buildUsageCard({
+        snapshot: res.snapshot,
+        currentModel,
+        fromCache: res.fromCache,
+        stale: res.stale,
+        error: res.error,
+      });
+      let toastType = 'success';
+      let toastMsg = '✅ 账户额度已刷新';
+      if (!res.snapshot && res.error) {
+        toastType = 'error';
+        toastMsg = `查询额度失败：${res.error}`;
+      } else if (res.stale) {
+        toastType = 'warning';
+        toastMsg = '刷新失败，已显示缓存额度';
+      } else if (res.fromCache) {
+        toastType = 'info';
+        toastMsg = '📊 账户额度（缓存）';
+      }
+      if (inplace) {
+        return toastCardResponse(toastType, toastMsg, card);
+      }
+      void sendToTarget(card).catch((err) => {
+        console.error('[feishu-remote] send usage card error:', err.message);
+      });
+      return toastCardResponse(toastType, toastMsg);
+    });
   }
 
   if (cmd === 'update_check') {

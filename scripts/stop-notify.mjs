@@ -19,7 +19,12 @@ import {
   findBoundTopicForConversation,
   resolveDefaultTopicChatId,
 } from './lib/bridge-helpers.mjs';
-import { extractStopReplyPreview, isSubagentConversation } from './lib/desktop-sessions.mjs';
+import {
+  extractLatestAskQuestion,
+  extractStopReplyPreview,
+  getDesktopSessionDetail,
+  isSubagentConversation,
+} from './lib/desktop-sessions.mjs';
 
 const SKIP_REASONS = new Set(['TERMINAL_STEP_TYPE', 'USER_CANCELED', 'TERMINAL_CUSTOM_HOOK']);
 const DEDUP_WINDOW_MS = 15_000;
@@ -194,11 +199,44 @@ async function run() {
   ) || '未指定目录';
   const modelName = sanitizeInlineCode(payload.modelName || '', 64);
   const promptPreview = String(payload.lastUserInput || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const transcriptPath = payload.transcriptPath || payload.transcript_path || '';
   const replyPreviewInfo = extractStopReplyPreview({
     conversationId,
-    transcriptPath: payload.transcriptPath || payload.transcript_path || '',
+    transcriptPath,
     maxChars: 360,
   });
+
+  let latestAskQuestions = transcriptPath ? extractLatestAskQuestion(transcriptPath) : null;
+  if (!latestAskQuestions && conversationId) {
+    const detail = getDesktopSessionDetail(conversationId);
+    latestAskQuestions = detail?.brainDir ? extractLatestAskQuestion(detail.brainDir) : null;
+  }
+  const singleAskQuestion =
+    Array.isArray(latestAskQuestions) &&
+    latestAskQuestions.length === 1 &&
+    !latestAskQuestions[0]?.isMultiSelect &&
+    latestAskQuestions[0]?.options?.length >= 1 &&
+    latestAskQuestions[0]?.options?.length <= 4
+      ? latestAskQuestions[0]
+      : null;
+
+  const ASK_BADGES = ['1️⃣', '2️⃣', '3️⃣', '4️⃣'];
+  const buildDesktopAskRows = (extraThreadRootId = '') => {
+    if (!singleAskQuestion || !conversationId) return [];
+    const btns = singleAskQuestion.options.map((_opt, idx) => ({
+      label: `${ASK_BADGES[idx] || `${idx + 1}.`} 选${idx + 1}并接管`,
+      type: idx === 0 ? 'primary' : 'default',
+      value: {
+        cmd: 'desktop_ask_answer',
+        arg: conversationId,
+        cwd: workspaceDir,
+        q: 0,
+        o: idx,
+        ...(extraThreadRootId ? { threadRootId: extraThreadRootId } : {}),
+      },
+    }));
+    return chunkButtons(btns, 2);
+  };
 
   const lines = [
     `- **工作区**：\`${workspaceName}\``,
@@ -254,11 +292,13 @@ async function run() {
       { label: '🔓 结束本楼追踪', value: { cmd: 'unlink_topic', threadRootId: tRoot } },
       { label: '⚙️ 控制面板', value: { cmd: 'panel', threadRootId: tRoot } },
     ];
+    const topicAskRows = buildDesktopAskRows(tRoot);
     const topicCard = buildCard({
       title: isError ? '⚠️ 电脑端任务异常结束（本话题）' : '🔔 电脑端有新进展（已回流本话题）',
       template: isError ? 'orange' : 'green',
       markdown: lines.join('\n'),
       buttonRows: [
+        ...topicAskRows,
         ...chunkButtons(topicActionRow, 2),
         muteRow.map((b) => ({ ...b, value: { ...b.value, threadRootId: tRoot } })),
       ],
@@ -354,11 +394,12 @@ async function run() {
   }
   actionRow.push({ label: '⚙️ 控制面板', value: { cmd: 'panel' } });
 
+  const p2pAskRows = buildDesktopAskRows();
   const card = buildCard({
     title: isError ? '⚠️ 本地 Antigravity 任务异常结束' : '🔔 本地 Antigravity 任务已完成',
     template: isError ? 'orange' : 'green',
     markdown: lines.join('\n'),
-    buttonRows: [...chunkButtons(actionRow, 3), muteRow],
+    buttonRows: [...p2pAskRows, ...chunkButtons(actionRow, 3), muteRow],
     footer: conversationId
       ? hasTopicGroup
         ? '点「🧵 新开话题接管」在话题群独立承接，或点「📱 当前私聊接管」快速续聊'

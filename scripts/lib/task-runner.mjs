@@ -30,7 +30,7 @@ import {
 } from './command-boards.mjs';
 
 const FILE_MODIFY_TOOL_RE = /^(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|apply_patch|notebook_edit)$/i;
-const PERMISSION_DENIED_RE = /permission check failed|user denied permission|permission denied to run|requires approval|not allowed in (?:accept-edits|plan) mode/i;
+const PERMISSION_DENIED_RE = /permission check failed|user denied permission|permission denied to run|requires approval|not allowed in (?:accept-edits|plan) mode|required the ["']?[\w-]+["']? permission|headless mode cannot prompt|auto-denied|permissions\.allow in settings\.json/i;
 
 export function isExplicitFailureStatus(status) {
   const normalized = String(status || '').trim().toUpperCase();
@@ -347,6 +347,7 @@ export function createTaskRunner({
   lastTaskByChat,
   recordCardThread = () => {},
   sessionPool: providedPool = null,
+  usageTracker = null,
 }) {
   const sessionPool = providedPool || createAgySessionPool();
   const asyncStreamStates = new Map();
@@ -479,6 +480,9 @@ export function createTaskRunner({
         if (result.toolsUsed?.length > 0) footerParts.push(`工具 ${result.toolsUsed.length} 次`);
         const usageText = formatUsageSummary(result.usage);
         if (usageText) footerParts.push(usageText);
+        const asyncModel = entry?.signature?.model || cfg?.agy?.defaultModel || '';
+        const quotaWarning = usageTracker?.getLowQuotaFooterWarning?.({ model: asyncModel }) || '';
+        if (quotaWarning) footerParts.push(quotaWarning);
         if (isParked) footerParts.push('🟢 后台保活中');
         if (result.conversationId) footerParts.push(`会话 ${result.conversationId.slice(0, 8)}`);
 
@@ -537,11 +541,17 @@ export function createTaskRunner({
           }
         }
         asyncStreamStates.delete(runKey);
+        if (usageTracker) {
+          void usageTracker.refreshInBackground(cfg);
+        }
       }
     }).catch((err) => {
       console.error('[feishu-remote] async stream card error:', err);
       if (type === 'result') {
         asyncStreamStates.delete(runKey);
+        if (usageTracker) {
+          void usageTracker.refreshInBackground(cfg);
+        }
       }
     });
   };
@@ -980,6 +990,11 @@ export function createTaskRunner({
       if (usageText) {
         footerParts.push(usageText);
       }
+      const effectiveModel = freshChat.model || config?.agy?.defaultModel || '';
+      const quotaWarning = usageTracker?.getLowQuotaFooterWarning?.({ model: effectiveModel }) || '';
+      if (quotaWarning) {
+        footerParts.push(quotaWarning);
+      }
       if (turnOverrides.goalAutoFull) {
         footerParts.push('模式 full(goal自动)', '不限时');
       } else if (turnOverrides.isGoalTurn) {
@@ -1132,6 +1147,7 @@ export function createTaskRunner({
         ...(drift.drifted
           ? [{ label: '🔄 同步电脑进展', value: { cmd: 'desktop_sync_latest', arg: freshChat.originDesktopSession.id } }]
           : []),
+        ...(quotaWarning ? [{ label: '📊 查看额度', value: { cmd: 'usage' } }] : []),
         ...(freshChat.conversationId ? [{ label: '💻 交回电脑', value: { cmd: 'handoff' } }] : []),
         { label: '🆕 新对话', value: { cmd: 'new' } },
         { label: '⚙️ 控制面板', value: { cmd: 'panel' } },
@@ -1208,6 +1224,9 @@ export function createTaskRunner({
         }
       } catch (finishErr) {
         console.error('[feishu-remote] streamSession.finish error after turn completed:', finishErr);
+      }
+      if (usageTracker && !result.aborted) {
+        void usageTracker.refreshInBackground(config);
       }
 
       if (messageId && !result.aborted && !isFailed && !isWaitingOnBackground) {

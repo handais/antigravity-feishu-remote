@@ -727,23 +727,45 @@ function collectTextSegments(node, out) {
   if (node.body?.elements) collectTextSegments(node.body.elements, out);
 }
 
+const CARDKIT_FALLBACK_PLACEHOLDER_RE =
+  /^(?:请升级至最新版本客户端[，,]?\s*以查看内容|please\s+(?:upgrade|update)\s+to\s+the\s+latest\s+version(?:\s+of\s+(?:lark|feishu))?(?:\s+client)?\s+to\s+view(?:\s+the)?\s+content)\.?$/i;
+
 export function extractInteractiveCardText(parsed) {
   if (!parsed || typeof parsed !== 'object') return '';
-  const parts = [];
-  const headerTitle = parsed.header?.title?.content || parsed.title || '';
-  if (typeof headerTitle === 'string' && headerTitle.trim()) {
-    parts.push(`【卡片标题】${headerTitle.trim()}`);
-  }
-  collectTextSegments(parsed.body?.elements || parsed.elements || [], parts);
+  const rawTitle = parsed.header?.title?.content || parsed.title || '';
+  const headerTitle = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : '';
+
+  const rawBodyParts = [];
+  collectTextSegments(parsed.body?.elements || parsed.elements || [], rawBodyParts);
+
+  let strippedFallback = false;
   const seen = new Set();
-  const deduped = [];
-  for (const part of parts) {
-    if (!seen.has(part)) {
-      seen.add(part);
-      deduped.push(part);
+  const bodyParts = [];
+  for (const part of rawBodyParts) {
+    const trimmed = String(part || '').trim();
+    if (!trimmed) continue;
+    if (CARDKIT_FALLBACK_PLACEHOLDER_RE.test(trimmed)) {
+      strippedFallback = true;
+      continue;
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      bodyParts.push(trimmed);
     }
   }
-  return deduped.join('\n').trim();
+
+  if (strippedFallback && bodyParts.length === 0) {
+    return headerTitle
+      ? `【卡片标题】${headerTitle}\n（注：飞书 message.get API 暂不返回 CardKit 2.0 卡片正文，非客户端渲染异常）`
+      : '';
+  }
+
+  const out = [];
+  if (headerTitle) {
+    out.push(`【卡片标题】${headerTitle}`);
+  }
+  out.push(...bodyParts);
+  return out.join('\n').trim();
 }
 
 export async function fetchQuotedMessageContext(
