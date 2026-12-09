@@ -4,164 +4,281 @@ import os from 'node:os';
 import path from 'node:path';
 
 const RETRY_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const ensuredPrivateDirs = new Set();
+const TIMESTAMPED_CONSOLE_SYM = Symbol.for('antigravity.feishuRemote.timestampedConsole');
+const pad2 = (n) => String(n).padStart(2, '0');
 
-function sleepSync(ms) {
+export function sleepSync(ms) {
   try {
     Atomics.wait(RETRY_SLEEP_BUF, 0, 0, ms);
   } catch {
     const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // Fallback busy-wait if Atomics.wait is disallowed
-    }
+    while (Date.now() < end) { /* fallback busy-wait */ }
   }
 }
 
-/**
- * Atomically write a private file with restrictive permissions and Windows EPERM/EBUSY rename retries.
- */
+function ensureDir0700(dir, dirMode = 0o700) {
+  const key = `${dir}:${dirMode}`;
+  if (ensuredPrivateDirs.has(key)) return;
+  fs.mkdirSync(dir, { recursive: true, mode: dirMode });
+  try { fs.chmodSync(dir, dirMode); } catch { /* unsupported FS */ }
+  if (ensuredPrivateDirs.size > 256) ensuredPrivateDirs.clear();
+  ensuredPrivateDirs.add(key);
+}
+
 export function writePrivateFileAtomic(filePath, content, { mode = 0o600, dirMode = 0o700 } = {}) {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true, mode: dirMode });
+  ensureDir0700(dir, dirMode);
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  let renamed = false;
   try {
-    fs.chmodSync(dir, dirMode);
-  } catch {
-    // Ignore on filesystems that do not support POSIX chmod
-  }
-
-  const suffix = crypto.randomBytes(4).toString('hex');
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${suffix}`;
-  try {
-    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
     try {
-      fs.chmodSync(tmpPath, mode);
-    } catch {
-      // Ignore on unsupported filesystems
+      fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        ensuredPrivateDirs.delete(`${dir}:${dirMode}`);
+        ensureDir0700(dir, dirMode);
+        fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+      } else {
+        throw err;
+      }
     }
-
-    const maxAttempts = 5;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try { fs.chmodSync(tmpPath, mode); } catch { /* unsupported FS */ }
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
       try {
         fs.renameSync(tmpPath, filePath);
+        renamed = true;
         return;
       } catch (err) {
-        const retryable = err?.code === 'EPERM' || err?.code === 'EBUSY';
-        if (!retryable || attempt === maxAttempts) {
-          throw err;
-        }
+        if ((err?.code !== 'EPERM' && err?.code !== 'EBUSY') || attempt === 5) throw err;
         sleepSync(20 * attempt);
       }
     }
   } finally {
-    try {
-      if (fs.existsSync(tmpPath)) {
-        fs.rmSync(tmpPath, { force: true });
-      }
-    } catch {
-      // Ignore temp file cleanup errors
+    if (!renamed) {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
     }
   }
 }
 
-/**
- * Acquire an exclusive advisory lockfile around synchronous read-modify-write transactions.
- */
 export function withFileLock(lockPath, fn, { timeoutMs = 2000, staleMs = 5000 } = {}) {
-  const dir = path.dirname(lockPath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureDir0700(path.dirname(lockPath), 0o700);
   const deadline = Date.now() + Math.max(50, Number(timeoutMs) || 2000);
   const staleLimit = Math.max(500, Number(staleMs) || 5000);
+  const token = crypto.randomBytes(8).toString('hex');
   let acquired = false;
   let fd = null;
 
   while (true) {
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`, 'utf8');
+      fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`, 'utf8');
       fs.closeSync(fd);
       fd = null;
       acquired = true;
       break;
     } catch (err) {
       if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // Ignore close error
-        }
+        try { fs.closeSync(fd); } catch { /* ignore */ }
         fd = null;
       }
-      if (err?.code !== 'EEXIST') {
-        throw err;
+      if (err?.code === 'ENOENT') {
+        ensuredPrivateDirs.clear();
+        ensureDir0700(path.dirname(lockPath), 0o700);
+        continue;
       }
+      if (err?.code !== 'EEXIST') throw err;
       try {
         const stat = fs.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > staleLimit) {
-          fs.rmSync(lockPath, { force: true });
+          const stalePath = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+          try {
+            fs.renameSync(lockPath, stalePath);
+            try { fs.rmSync(stalePath, { force: true }); } catch { /* ignore */ }
+          } catch { /* another contender reclaimed it */ }
           continue;
         }
       } catch {
-        // Lock disappeared concurrently; retry immediately
         continue;
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out acquiring file lock: ${lockPath}`);
-      }
+      if (Date.now() >= deadline) throw new Error(`Timed out acquiring file lock: ${lockPath}`);
       sleepSync(15);
     }
   }
 
+  const release = () => {
+    if (!acquired) return;
+    acquired = false;
+    try {
+      const current = fs.readFileSync(lockPath, 'utf8');
+      if (current.includes(token)) fs.rmSync(lockPath, { force: true });
+    } catch { /* ignore */ }
+  };
+
   try {
-    return fn();
-  } finally {
-    if (acquired) {
-      try {
-        fs.rmSync(lockPath, { force: true });
-      } catch {
-        // Ignore lock cleanup errors
-      }
+    const result = fn();
+    if (result && typeof result.then === 'function') {
+      return typeof result.finally === 'function' ? result.finally(release) : Promise.resolve(result).finally(release);
     }
+    release();
+    return result;
+  } catch (err) {
+    release();
+    throw err;
   }
 }
 
-/**
- * Atomically write a JSON object with 0600 permissions.
- */
 export function writePrivateJsonAtomic(filePath, data) {
   writePrivateFileAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
-/**
- * Read stdin completely up to `timeoutMs` (resolves early on EOF or TTY).
- */
-export function readStdinWithTimeout(timeoutMs = 2000) {
-  return new Promise((resolve) => {
-    if (process.stdin.isTTY) {
-      resolve('');
-      return;
+export function readJsonSafe(filePath, fallback = null) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+export function readFileTail(filePath, maxTailBytes = 1024 * 1024) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.size <= 0) return { text: '', truncated: false, size: 0 };
+    const cap = Math.max(1, Number(maxTailBytes) || 1024 * 1024);
+    const truncated = stat.size > cap;
+    const len = truncated ? cap : stat.size;
+    const start = stat.size - len;
+    const buf = Buffer.allocUnsafe(len);
+    const bytesRead = fs.readSync(fd, buf, 0, len, start);
+    let text = buf.subarray(0, bytesRead).toString('utf8');
+    if (truncated) {
+      const nl = text.indexOf('\n');
+      text = nl >= 0 ? text.slice(nl + 1) : '';
     }
+    return { text, truncated, size: stat.size };
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+export function safeSliceUtf16(str, start = 0, end = undefined) {
+  const s = String(str ?? '');
+  let a = Math.max(0, Math.min(s.length, start));
+  let b = end === undefined ? s.length : Math.max(a, Math.min(s.length, end));
+  if (a > 0 && a < s.length) {
+    const c = s.charCodeAt(a);
+    if (c >= 0xdc00 && c <= 0xdfff) a += 1;
+  }
+  if (b > a && b < s.length) {
+    const c = s.charCodeAt(b - 1);
+    if (c >= 0xd800 && c <= 0xdbff) b -= 1;
+  }
+  return s.slice(a, b);
+}
+
+export function truncateSafe(str, maxLen, suffix = '…') {
+  const s = String(str ?? '');
+  if (!maxLen || s.length <= maxLen) return s;
+  const take = Math.max(1, maxLen - suffix.length);
+  return `${safeSliceUtf16(s, 0, take)}${suffix}`;
+}
+
+export function writeExclusiveJson(filePath, data, { dirMode = 0o700, mode = 0o600 } = {}) {
+  const dir = path.dirname(filePath);
+  ensureDir0700(dir, dirMode);
+  const content = `${JSON.stringify(data, null, 2)}\n`;
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    try { fs.chmodSync(tmpPath, mode); } catch { /* ignore */ }
+    try {
+      fs.linkSync(tmpPath, filePath);
+      return { written: true };
+    } catch (err) {
+      if (err?.code === 'EEXIST') return { written: false };
+      if (err?.code !== 'EXDEV' && err?.code !== 'EPERM' && err?.code !== 'ENOTSUP') throw err;
+      try {
+        fs.writeFileSync(filePath, content, { encoding: 'utf8', mode, flag: 'wx' });
+        return { written: true };
+      } catch (wxErr) {
+        if (wxErr?.code === 'EEXIST') return { written: false };
+        throw wxErr;
+      }
+    }
+  } finally {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+  }
+}
+
+export function pollForDecision(dir, targetName, readFn, onTimeout, { timeoutMs = 120_000, pollMs = 300 } = {}) {
+  return new Promise((resolve) => {
+    const immediate = readFn();
+    if (immediate) return resolve(immediate);
+    const totalMs = Math.max(50, Number(timeoutMs) || 120_000);
+    const interval = Math.max(25, Math.min(1000, Number(pollMs) || 300));
+    const deadline = Date.now() + totalMs;
+    let settled = false;
+    let watcher = null;
+    let timer = null;
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { watcher?.close(); } catch { /* ignore */ }
+      resolve(val);
+    };
+
+    const check = () => {
+      if (settled) return;
+      const res = readFn();
+      if (res) return finish(res);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return finish(onTimeout());
+      timer = setTimeout(check, Math.min(interval, remaining));
+    };
+
+    try {
+      ensureDir0700(dir, 0o700);
+      watcher = fs.watch(dir, { persistent: false }, (_evt, fname) => {
+        if (!fname || String(fname) === targetName) {
+          const res = readFn();
+          if (res) finish(res);
+        }
+      });
+      watcher.on('error', () => {});
+    } catch { /* fallback to timer only */ }
+
+    timer = setTimeout(check, Math.min(interval, Math.max(1, deadline - Date.now())));
+  });
+}
+
+export function readStdinWithStatus(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) return resolve({ data: '', timedOut: false });
     let data = '';
     let settled = false;
-    const finish = () => {
+    const finish = (timedOut) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(data);
+      resolve({ data, timedOut });
     };
-    const timer = setTimeout(finish, timeoutMs);
+    const timer = setTimeout(() => finish(true), timeoutMs);
     timer.unref();
     process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on('end', finish);
-    process.stdin.on('error', finish);
+    process.stdin.on('data', (chunk) => { data += chunk; });
+    process.stdin.on('end', () => finish(false));
+    process.stdin.on('error', () => finish(false));
     process.stdin.resume();
   });
 }
 
-/**
- * Expand `~` / `~/` / `~\` prefixes and resolve relative paths against `baseCwd`.
- */
+export async function readStdinWithTimeout(timeoutMs = 2000) {
+  return (await readStdinWithStatus(timeoutMs)).data;
+}
+
 export function expandHomePath(inputPath, baseCwd = '') {
   const trimmed = String(inputPath || '').trim();
   if (!trimmed) return baseCwd || os.homedir();
@@ -172,87 +289,40 @@ export function expandHomePath(inputPath, baseCwd = '') {
   return path.resolve(baseCwd || os.homedir(), trimmed);
 }
 
-/**
- * Sanitize dynamic strings before embedding inside markdown inline code spans.
- */
 export function sanitizeInlineCode(text, maxLen = 0) {
-  let clean = String(text ?? '')
-    .replace(/\0/g, '')
-    .replace(/[`\r\n]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (maxLen > 0 && clean.length > maxLen) {
-    clean = clean.slice(0, maxLen);
-  }
-  return clean;
+  let clean = String(text ?? '').replace(/\0/g, '').replace(/[`\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return maxLen > 0 && clean.length > maxLen ? safeSliceUtf16(clean, 0, maxLen) : clean;
 }
 
-/**
- * Mask opaque user/chat identifiers for safe diagnostic logging.
- */
 export function maskIdentifier(id) {
   const raw = String(id || '').trim();
   if (!raw) return '';
-  if (raw.length <= 8) return '***';
-  return `${raw.slice(0, 6)}***${raw.slice(-4)}`;
+  return raw.length <= 8 ? '***' : `${raw.slice(0, 6)}***${raw.slice(-4)}`;
 }
 
-const TIMESTAMPED_CONSOLE_SYM = Symbol.for('antigravity.feishuRemote.timestampedConsole');
-
-function pad2(num) {
-  return String(num).padStart(2, '0');
-}
-
-function pad3(num) {
-  return String(num).padStart(3, '0');
-}
-
-/**
- * Format a Date (or timestamp) as local wall-clock time `YYYY-MM-DD HH:mm:ss.SSS±HH:MM`.
- */
 export function formatLocalTimestamp(input = new Date()) {
   const d = input instanceof Date ? input : new Date(input);
   const safe = Number.isNaN(d.getTime()) ? new Date() : d;
-  const year = safe.getFullYear();
-  const month = pad2(safe.getMonth() + 1);
-  const day = pad2(safe.getDate());
-  const hours = pad2(safe.getHours());
-  const minutes = pad2(safe.getMinutes());
-  const seconds = pad2(safe.getSeconds());
-  const millis = pad3(safe.getMilliseconds());
-  const offsetMin = -safe.getTimezoneOffset();
-  const sign = offsetMin >= 0 ? '+' : '-';
-  const absOffset = Math.abs(offsetMin);
-  const offsetHours = pad2(Math.floor(absOffset / 60));
-  const offsetMins = pad2(absOffset % 60);
-  return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}.${millis}${sign}${offsetHours}:${offsetMins}`;
+  const off = -safe.getTimezoneOffset();
+  const abs = Math.abs(off);
+  return `${safe.getFullYear()}-${pad2(safe.getMonth() + 1)}-${pad2(safe.getDate())} ` +
+    `${pad2(safe.getHours())}:${pad2(safe.getMinutes())}:${pad2(safe.getSeconds())}.${String(safe.getMilliseconds()).padStart(3, '0')}` +
+    `${off >= 0 ? '+' : '-'}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
 }
 
-/**
- * Idempotently prefix `console.log`/`info`/`warn`/`error` with local timestamps.
- */
 export function installTimestampedConsole(targetConsole = console, { now = () => new Date() } = {}) {
-  if (!targetConsole || targetConsole[TIMESTAMPED_CONSOLE_SYM]) {
-    return targetConsole;
-  }
+  if (!targetConsole || targetConsole[TIMESTAMPED_CONSOLE_SYM]) return targetConsole;
   for (const method of ['log', 'info', 'warn', 'error']) {
-    const original = targetConsole[method];
-    if (typeof original !== 'function') continue;
+    const orig = targetConsole[method];
+    if (typeof orig !== 'function') continue;
     targetConsole[method] = (...args) => {
       const prefix = `[${formatLocalTimestamp(now())}]`;
-      if (args.length === 0) {
-        return original.call(targetConsole, prefix);
-      }
-      if (typeof args[0] === 'string') {
-        return original.call(targetConsole, `${prefix} ${args[0]}`, ...args.slice(1));
-      }
-      return original.call(targetConsole, prefix, ...args);
+      if (args.length === 0) return orig.call(targetConsole, prefix);
+      return typeof args[0] === 'string'
+        ? orig.call(targetConsole, `${prefix} ${args[0]}`, ...args.slice(1))
+        : orig.call(targetConsole, prefix, ...args);
     };
   }
-  Object.defineProperty(targetConsole, TIMESTAMPED_CONSOLE_SYM, {
-    value: true,
-    enumerable: false,
-    configurable: true,
-  });
+  Object.defineProperty(targetConsole, TIMESTAMPED_CONSOLE_SYM, { value: true, enumerable: false, configurable: true });
   return targetConsole;
 }

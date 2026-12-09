@@ -5,173 +5,114 @@ import { detectAgyBin } from './config.mjs';
 
 export const VALID_MODES = ['accept-edits', 'plan', 'auto', 'full', 'default'];
 export const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9._:/@+-]{1,128}$/;
-const SAFE_CONV_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}$/;
+const SAFE_CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_COMPACT_RE = /^\/compact(?:\s+[^&|<>^%\r\n"'`]+)?$/i;
+const WIN_KEYS = ['USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'ProgramFiles', 'ProgramFiles(x86)'];
+const SAFE_ENV_KEYS = ['SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_CONFIG_HOME', 'LC_ALL', 'LC_CTYPE'];
+const MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
+const modelsCache = new Map();
+const modelsInFlight = new Map();
 
-export function isValidModelName(model) {
+export const isValidModelName = (model) => {
   const clean = String(model || '').trim();
   return Boolean(clean && SAFE_MODEL_NAME_RE.test(clean));
-}
+};
 
-export function isSafeCliConversationId(id) {
+export const isSafeCliConversationId = (id) => {
   const clean = String(id || '').trim();
-  return Boolean(clean && clean !== '.' && clean !== '..' && SAFE_CONV_ID_RE.test(clean));
+  return Boolean(clean && !clean.includes('..') && SAFE_CONV_ID_RE.test(clean));
+};
+
+export function isSlashCommandPrintPrompt(prompt = '') {
+  const clean = String(prompt || '').trim();
+  if (!clean || clean.length > 4000) return false;
+  return SAFE_COMPACT_RE.test(clean.replace(/^\[agy\]\s*/i, ''));
 }
 
-export function buildAgyStreamInputLine(prompt) {
-  return `${JSON.stringify({ event: 'user', message: { content: String(prompt ?? '') } })}\n`;
-}
+export const buildAgyStreamInputLine = (prompt) =>
+  `${JSON.stringify({ event: 'user', message: { content: String(prompt ?? '') } })}\n`;
 
-export function buildAgyArgs({
-  prompt = '',
-  useStdin = false,
-  conversationId = '',
-  mode = 'auto',
-  model = '',
-  effort = '',
-  timeoutSeconds = 3600,
-}) {
-  const args = useStdin
-    ? ['--input-format', 'stream-json', '--output-format', 'stream-json']
-    : ['-p', prompt, '--output-format', 'stream-json'];
+export function buildAgyArgs({ prompt = '', useStdin = false, conversationId = '', mode = 'auto', model = '', effort = '', timeoutSeconds = 3600 }) {
+  const args = useStdin ? ['--input-format', 'stream-json', '--output-format', 'stream-json'] : ['-p', prompt, '--output-format', 'stream-json'];
   if (conversationId) {
-    if (!isSafeCliConversationId(conversationId)) {
-      throw new Error(`Invalid conversationId rejected: ${conversationId}`);
-    }
+    if (!isSafeCliConversationId(conversationId)) throw new Error(`Invalid conversationId rejected: ${conversationId}`);
     args.push('--conversation', conversationId);
   }
-  if (mode === 'plan' || mode === 'accept-edits' || mode === 'auto') {
-    args.push('--mode', mode);
-  } else if (mode === 'full') {
-    args.push('--dangerously-skip-permissions');
-  }
+  if (mode === 'plan' || mode === 'accept-edits' || mode === 'auto') args.push('--mode', mode);
+  else if (mode === 'full') args.push('--dangerously-skip-permissions');
   if (model && model !== 'default') {
-    if (!isValidModelName(model)) {
-      throw new Error(`Invalid model name rejected: ${model}`);
-    }
+    if (!isValidModelName(model)) throw new Error(`Invalid model name rejected: ${model}`);
     args.push('--model', model);
   }
-  if (effort && VALID_EFFORTS.includes(effort)) {
-    args.push('--effort', effort);
-  }
-  if (typeof timeoutSeconds === 'number' && timeoutSeconds > 0) {
-    args.push('--print-timeout', `${Math.floor(timeoutSeconds)}s`);
-  }
+  if (effort && VALID_EFFORTS.includes(effort)) args.push('--effort', effort);
+  if (typeof timeoutSeconds === 'number' && timeoutSeconds > 0) args.push('--print-timeout', `${Math.floor(timeoutSeconds)}s`);
   return args;
 }
 
-function cleanSummaryText(val, maxLen = 80) {
-  return String(val || '')
-    .replace(/\s+/g, ' ')
-    .replace(/`/g, "'")
-    .trim()
-    .slice(0, maxLen);
-}
+const cleanSummary = (val, maxLen = 80) => String(val || '').replace(/\s+/g, ' ').replace(/`/g, "'").trim().slice(0, maxLen);
 
 function summarizeToolParameters(toolName, params = {}) {
   if (!params || typeof params !== 'object') return '';
-  if (params.CommandLine) return cleanSummaryText(params.CommandLine, 80);
-  if (params.Path) return cleanSummaryText(params.Path, 80);
-  if (params.query) return cleanSummaryText(params.query, 80);
-  if (params.Prompt) return cleanSummaryText(params.Prompt, 60);
-  const firstKey = Object.keys(params)[0];
-  if (firstKey && params[firstKey] !== undefined) {
-    return cleanSummaryText(`${firstKey}=${params[firstKey]}`, 72);
+  if (params.CommandLine) return cleanSummary(params.CommandLine, 80);
+  if (params.Path) return cleanSummary(params.Path, 80);
+  if (params.query) return cleanSummary(params.query, 80);
+  if (params.Prompt) return cleanSummary(params.Prompt, 60);
+  const k = Object.keys(params)[0];
+  return k && params[k] !== undefined ? cleanSummary(`${k}=${params[k]}`, 72) : cleanSummary(toolName || '', 40);
+}
+
+function extractErrorText(val) {
+  if (!val) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'object') {
+    const nested = val.message || val.error || val.detail || val.reason || '';
+    if (typeof nested === 'string' && nested.trim()) return nested.trim();
+    try { return JSON.stringify(val).trim(); } catch { return ''; }
   }
-  return cleanSummaryText(toolName || '', 40);
+  return String(val).trim();
 }
 
 export function parseAgyStreamLine(line) {
   const trimmed = String(line || '').trim();
   if (!trimmed) return null;
-  if (!trimmed.startsWith('{')) {
-    return { kind: 'non_json', raw: trimmed };
-  }
+  if (!trimmed.startsWith('{')) return { kind: 'non_json', raw: trimmed };
   let parsed;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return { kind: 'non_json', raw: trimmed };
-  }
+  try { parsed = JSON.parse(trimmed); } catch { return { kind: 'non_json', raw: trimmed }; }
 
   if (parsed.event === 'init') {
-    return {
-      kind: 'init',
-      conversationId: parsed.conversation_id || '',
-      cwd: parsed.init?.cwd || '',
-      permissionMode: parsed.init?.permission_mode || '',
-    };
+    const hasExpanded = Array.isArray(parsed.init?.expanded_commands);
+    return { kind: 'init', conversationId: parsed.conversation_id || '', cwd: parsed.init?.cwd || '', permissionMode: parsed.init?.permission_mode || '', ...(hasExpanded ? { expandedCommands: parsed.init.expanded_commands } : {}) };
   }
-
   if (parsed.event === 'step_update' && parsed.step_update) {
     const su = parsed.step_update;
     const stepType = su.step_type || '';
     const state = su.state || '';
+    const toolName = su.tool_name || su.tool_info?.name || 'tool';
     if (stepType === 'tool' && state === 'ACTIVE') {
-      const toolName = su.tool_name || su.tool_info?.name || 'tool';
-      return {
-        kind: 'tool_start',
-        stepIndex: su.step_index,
-        toolName,
-        summary: summarizeToolParameters(toolName, su.tool_info?.parameters),
-        parameters: su.tool_info?.parameters || null,
-      };
+      return { kind: 'tool_start', stepIndex: su.step_index, toolName, summary: summarizeToolParameters(toolName, su.tool_info?.parameters), parameters: su.tool_info?.parameters || null };
     }
     if (stepType === 'tool' && state === 'DONE') {
-      return {
-        kind: 'tool_done',
-        stepIndex: su.step_index,
-        toolName: su.tool_name || su.tool_info?.name || 'tool',
-        durationSeconds: su.duration_seconds,
-      };
+      return { kind: 'tool_done', stepIndex: su.step_index, toolName, durationSeconds: su.duration_seconds };
     }
     const upperState = String(state || '').toUpperCase();
-    const rawToolErr = String(su.error || su.error_message || su.tool_info?.error || '').trim();
-    if (
-      stepType === 'tool' &&
-      (['ERROR', 'FAILED', 'DENIED', 'CANCELLED', 'CANCELED'].includes(upperState) || (state !== 'ACTIVE' && Boolean(rawToolErr)))
-    ) {
-      const toolName = su.tool_name || su.tool_info?.name || 'tool';
-      return {
-        kind: 'tool_error',
-        stepIndex: su.step_index,
-        toolName,
-        state: upperState || 'ERROR',
-        summary: summarizeToolParameters(toolName, su.tool_info?.parameters),
-        error: rawToolErr,
-        durationSeconds: su.duration_seconds,
-      };
+    const rawToolErr = extractErrorText(su.error) || extractErrorText(su.error_message) || extractErrorText(su.tool_info?.error);
+    const stepUsage = su.usage && typeof su.usage === 'object' ? su.usage : null;
+    if (stepType === 'tool' && (['ERROR', 'FAILED', 'DENIED', 'CANCELLED', 'CANCELED'].includes(upperState) || (state !== 'ACTIVE' && Boolean(rawToolErr)))) {
+      return { kind: 'tool_error', stepIndex: su.step_index, toolName, state: upperState || 'ERROR', summary: summarizeToolParameters(toolName, su.tool_info?.parameters), error: rawToolErr, durationSeconds: su.duration_seconds };
     }
     if (stepType === 'agent_response' && typeof su.text_delta === 'string') {
-      return {
-        kind: 'text_delta',
-        stepIndex: su.step_index,
-        textDelta: su.text_delta,
-        state,
-      };
+      return { kind: 'text_delta', stepIndex: su.step_index, textDelta: su.text_delta, state, usage: stepUsage };
     }
-    return {
-      kind: 'step_update',
-      stepType,
-      state,
-      stepIndex: su.step_index,
-    };
+    return { kind: 'step_update', stepType, state, stepIndex: su.step_index, usage: stepUsage };
   }
-
   if (parsed.event === 'result' && parsed.result) {
     const r = parsed.result;
     return {
-      kind: 'result',
-      conversationId: r.conversation_id || '',
-      status: r.status || '',
-      response: r.response || '',
-      error: String(r.error || r.error_message || '').trim(),
-      durationSeconds: r.duration_seconds,
-      finishedReason: r.finished_reason || '',
-      usage: r.usage || null,
+      kind: 'result', conversationId: r.conversation_id || '', status: r.status || '', response: r.response || '',
+      error: extractErrorText(r.error) || extractErrorText(r.error_message), durationSeconds: r.duration_seconds, finishedReason: r.finished_reason || '', usage: r.usage || null,
     };
   }
-
   return { kind: 'other', raw: parsed };
 }
 
@@ -181,20 +122,9 @@ export function buildChildEnv(config, agyBin, bridgeMeta = {}) {
   const pathParts = [
     path.dirname(process.execPath),
     agyBin ? path.dirname(agyBin) : '',
-    ...(isWin
-      ? []
-      : [
-          '/opt/homebrew/bin',
-          '/usr/local/bin',
-          '/usr/bin',
-          '/bin',
-          '/usr/sbin',
-          '/sbin',
-        ]),
+    ...(isWin ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']),
     ...(process.env.PATH || '').split(delim),
   ].filter(Boolean);
-  const dedupedPath = [...new Set(pathParts)].join(delim);
-
   const env = {
     HOME: process.env.HOME || process.env.USERPROFILE || '',
     USER: process.env.USER || process.env.USERNAME || '',
@@ -202,147 +132,87 @@ export function buildChildEnv(config, agyBin, bridgeMeta = {}) {
     ...(isWin ? {} : { SHELL: process.env.SHELL || '/bin/zsh' }),
     TERM: 'xterm-256color',
     LANG: process.env.LANG || 'en_US.UTF-8',
-    PATH: dedupedPath,
+    PATH: [...new Set(pathParts)].join(delim),
     FEISHU_REMOTE_BRIDGE_CHILD: '1',
   };
-
-  if (bridgeMeta?.chatId) env.FEISHU_REMOTE_CHAT_ID = String(bridgeMeta.chatId);
-  if (bridgeMeta?.openId) env.FEISHU_REMOTE_OPEN_ID = String(bridgeMeta.openId);
-  if (bridgeMeta?.sessionKey) env.FEISHU_REMOTE_SESSION_KEY = String(bridgeMeta.sessionKey);
-  if (bridgeMeta?.threadRootId) env.FEISHU_REMOTE_THREAD_ROOT_ID = String(bridgeMeta.threadRootId);
-  if (bridgeMeta?.mode) env.FEISHU_REMOTE_MODE = String(bridgeMeta.mode);
-
-  if (isWin) {
-    for (const winKey of [
-      'USERPROFILE',
-      'HOMEDRIVE',
-      'HOMEPATH',
-      'APPDATA',
-      'LOCALAPPDATA',
-      'SystemRoot',
-      'COMSPEC',
-      'PATHEXT',
-      'TEMP',
-      'TMP',
-      'ProgramFiles',
-      'ProgramFiles(x86)',
-    ]) {
-      if (process.env[winKey]) {
-        env[winKey] = process.env[winKey];
-      }
-    }
+  for (const [metaKey, envKey] of [['chatId', 'FEISHU_REMOTE_CHAT_ID'], ['openId', 'FEISHU_REMOTE_OPEN_ID'], ['sessionKey', 'FEISHU_REMOTE_SESSION_KEY'], ['threadRootId', 'FEISHU_REMOTE_THREAD_ROOT_ID'], ['mode', 'FEISHU_REMOTE_MODE']]) {
+    if (bridgeMeta?.[metaKey]) env[envKey] = String(bridgeMeta[metaKey]);
   }
-
-  if (process.env.FEISHU_REMOTE_CONFIG_DIR) {
-    env.FEISHU_REMOTE_CONFIG_DIR = process.env.FEISHU_REMOTE_CONFIG_DIR;
+  for (const k of [...(isWin ? WIN_KEYS : []), ...SAFE_ENV_KEYS, 'FEISHU_REMOTE_CONFIG_DIR', 'ANTIGRAVITY_API_KEY']) {
+    if (process.env[k]) env[k] = process.env[k];
   }
-  if (!isWin && process.env.TMPDIR) {
-    env.TMPDIR = process.env.TMPDIR;
-  }
-  for (const safeKey of [
-    'SSH_AUTH_SOCK',
-    'XDG_RUNTIME_DIR',
-    'DBUS_SESSION_BUS_ADDRESS',
-    'XDG_CONFIG_HOME',
-    'LC_ALL',
-    'LC_CTYPE',
-  ]) {
-    if (process.env[safeKey]) {
-      env[safeKey] = process.env[safeKey];
-    }
-  }
-
-  if (process.env.ANTIGRAVITY_API_KEY) {
-    env.ANTIGRAVITY_API_KEY = process.env.ANTIGRAVITY_API_KEY;
-  }
-
+  if (!isWin && process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
   const proxy = config?.agy?.proxy?.trim();
   if (proxy) {
-    env.http_proxy = proxy;
-    env.https_proxy = proxy;
-    env.HTTP_PROXY = proxy;
-    env.HTTPS_PROXY = proxy;
-    env.no_proxy = '127.0.0.1,localhost,::1';
-    env.NO_PROXY = '127.0.0.1,localhost,::1';
+    env.http_proxy = env.https_proxy = env.HTTP_PROXY = env.HTTPS_PROXY = proxy;
+    env.no_proxy = env.NO_PROXY = '127.0.0.1,localhost,::1';
   }
   return env;
 }
 
 export function getWindowsSpawnOpts(binPath) {
-  if (process.platform !== 'win32') {
-    return {};
-  }
-  return {
-    windowsHide: true,
-    ...(/\.(cmd|bat)$/i.test(String(binPath || '')) ? { shell: true } : {}),
-  };
+  if (process.platform !== 'win32') return {};
+  return { windowsHide: true, ...(/\.(cmd|bat)$/i.test(String(binPath || '')) ? { shell: true } : {}) };
 }
 
 export function killChildTree(child, sig = 'SIGTERM', useDetached = process.platform !== 'win32') {
   if (!child) return;
-  if (process.platform === 'win32') {
-    if (sig === 'SIGKILL' && child.pid) {
-      try {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'ignore',
-        }).unref();
-        return;
-      } catch {
-        // Fall back to child.kill
-      }
-    }
-    try {
-      child.kill(sig);
-    } catch {
-      // Ignore
-    }
-    return;
+  if (process.platform === 'win32' && sig === 'SIGKILL' && child.pid) {
+    try { spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref(); return; } catch { /* fallback */ }
   }
-  if (useDetached && child.pid) {
-    try {
-      process.kill(-child.pid, sig);
-      return;
-    } catch {
-      // Fall back to direct child signal
-    }
+  if (process.platform !== 'win32' && useDetached && child.pid) {
+    try { process.kill(-child.pid, sig); return; } catch { /* fallback */ }
   }
-  try {
-    child.kill(sig);
-  } catch {
-    // Ignore
-  }
+  try { child.kill(sig); } catch { /* ignore */ }
 }
 
-export function spawnAgyStreamProcess({
-  cwd,
-  conversationId = '',
-  mode = 'auto',
-  model = '',
-  effort = '',
-  timeoutSeconds = 3600,
-  config,
-  bridgeMeta = {},
-}) {
+export function scheduleSigkill(child, useDetached, delayMs = 3000) {
+  const t = setTimeout(() => {
+    if (child && child.exitCode === null && child.signalCode === null && !child.killed) killChildTree(child, 'SIGKILL', useDetached);
+  }, delayMs);
+  t.unref?.();
+  return t;
+}
+
+export function createStreamTurnAccumulator(initialConvId = '') {
+  return {
+    startedAt: Date.now(),
+    resolvedConvId: initialConvId || '',
+    accumulatedText: '',
+    toolsUsed: [],
+    toolErrors: [],
+    compacted: false,
+    finalResult: null,
+    ingest(evt) {
+      if (evt.kind === 'init') {
+        if (evt.conversationId) this.resolvedConvId = evt.conversationId;
+        if (Array.isArray(evt.expandedCommands) && evt.expandedCommands.some((c) => c?.name === 'compact')) this.compacted = true;
+      } else if (evt.kind === 'tool_start') {
+        this.toolsUsed.push(evt.toolName);
+      } else if (evt.kind === 'tool_error') {
+        this.toolErrors.push({ stepIndex: evt.stepIndex, toolName: evt.toolName, summary: evt.summary || '', error: evt.error || '', state: evt.state || 'ERROR' });
+      } else if (evt.kind === 'step_update' && evt.stepType === 'checkpoint' && String(evt.state || '').toUpperCase() === 'DONE') {
+        this.compacted = true;
+      } else if (evt.kind === 'text_delta') {
+        this.accumulatedText += evt.textDelta;
+      } else if (evt.kind === 'result') {
+        this.finalResult = evt;
+        if (evt.conversationId) this.resolvedConvId = evt.conversationId;
+      }
+    },
+  };
+}
+
+export function spawnAgyStreamProcess({ prompt = '', useStdin = true, cwd, conversationId = '', mode = 'auto', model = '', effort = '', timeoutSeconds = 3600, config, bridgeMeta = {} }) {
   const agyBin = config?.agy?.bin?.trim() || detectAgyBin();
-  if (!agyBin) {
-    throw new Error('Could not find `agy` binary. Set `agy.bin` in config or check PATH.');
-  }
-  const args = buildAgyArgs({
-    useStdin: true,
-    conversationId,
-    mode,
-    model,
-    effort,
-    timeoutSeconds,
-  });
-  const env = buildChildEnv(config, agyBin, bridgeMeta);
+  if (!agyBin) throw new Error('Could not find `agy` binary. Set `agy.bin` in config or check PATH.');
+  const args = buildAgyArgs({ prompt, useStdin, conversationId, mode, model, effort, timeoutSeconds });
   const useDetached = process.platform !== 'win32';
   const child = spawn(agyBin, args, {
     cwd: cwd || config?.agy?.defaultCwd || process.cwd(),
-    env,
+    env: buildChildEnv(config, agyBin, bridgeMeta),
     detached: useDetached,
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     ...getWindowsSpawnOpts(agyBin),
   });
   return { child, useDetached, agyBin };
@@ -350,187 +220,102 @@ export function spawnAgyStreamProcess({
 
 export function runAgyTurn({ prompt, cwd, conversationId = '', mode = 'auto', model = '', effort = '', config, bridgeMeta = {}, onEvent, signal }) {
   return new Promise((resolve, reject) => {
+    const useStdin = !isSlashCommandPrintPrompt(prompt);
     let spawned;
     try {
-      spawned = spawnAgyStreamProcess({
-        cwd,
-        conversationId,
-        mode,
-        model,
-        effort,
-        timeoutSeconds: config?.agy?.timeoutSeconds ?? 3600,
-        config,
-        bridgeMeta,
-      });
+      spawned = spawnAgyStreamProcess({ prompt, useStdin, cwd, conversationId, mode, model, effort, timeoutSeconds: config?.agy?.timeoutSeconds ?? 3600, config, bridgeMeta });
     } catch (err) {
-      reject(err);
-      return;
+      return reject(err);
     }
     const { child, useDetached } = spawned;
-
-    child.stdin.on('error', () => {
-      // Ignore EPIPE if child exits before stdin completes
-    });
-    try {
-      child.stdin.write(buildAgyStreamInputLine(prompt));
-      child.stdin.end();
-    } catch {
-      // Handled via child error/close listeners
+    if (useStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      try { child.stdin.write(buildAgyStreamInputLine(prompt)); child.stdin.end(); } catch { /* handled by close/error */ }
     }
-
+    const acc = createStreamTurnAccumulator(conversationId);
     let stderr = '';
-    let resolvedConvId = conversationId;
-    let accumulatedText = '';
-    let finalResult = null;
-    const toolsUsed = [];
-    const toolErrors = [];
     let aborted = false;
     let killTimer = null;
-
     const handleAbort = () => {
       aborted = true;
       if (!child.killed) {
         killChildTree(child, 'SIGTERM', useDetached);
-        killTimer = setTimeout(() => {
-          killChildTree(child, 'SIGKILL', useDetached);
-        }, 3000);
-        killTimer.unref();
+        killTimer = scheduleSigkill(child, useDetached, 3000);
       }
     };
-
     if (signal) {
-      if (signal.aborted) {
-        handleAbort();
-      } else {
-        signal.addEventListener('abort', handleAbort, { once: true });
-      }
+      if (signal.aborted) handleAbort();
+      else signal.addEventListener('abort', handleAbort, { once: true });
     }
-
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
       const evt = parseAgyStreamLine(line);
       if (!evt) return;
-      if (evt.kind === 'init' && evt.conversationId) {
-        resolvedConvId = evt.conversationId;
-      } else if (evt.kind === 'tool_start') {
-        toolsUsed.push(evt.toolName);
-      } else if (evt.kind === 'tool_error') {
-        toolErrors.push({
-          stepIndex: evt.stepIndex,
-          toolName: evt.toolName,
-          summary: evt.summary || '',
-          error: evt.error || '',
-          state: evt.state || 'ERROR',
-        });
-      } else if (evt.kind === 'text_delta') {
-        accumulatedText += evt.textDelta;
-      } else if (evt.kind === 'result') {
-        finalResult = evt;
-        if (evt.conversationId) {
-          resolvedConvId = evt.conversationId;
-        }
-      }
-      if (onEvent) {
-        try {
-          onEvent(evt);
-        } catch {
-          // Ignore callback errors
-        }
-      }
+      acc.ingest(evt);
+      try { onEvent?.(evt); } catch { /* ignore UI callback errors */ }
     });
-
-    child.stderr.on('data', (chunk) => {
-      if (stderr.length < 8192) {
-        stderr += chunk.toString('utf8');
-        if (stderr.length > 8192) {
-          stderr = stderr.slice(0, 8192);
-        }
-      }
-    });
-
-    child.on('error', (err) => {
-      if (killTimer) clearTimeout(killTimer);
-      if (signal) signal.removeEventListener('abort', handleAbort);
-      rl.close();
-      reject(err);
-    });
-
+    child.stderr.on('data', (chunk) => { if (stderr.length < 8192) stderr = (stderr + chunk.toString('utf8')).slice(0, 8192); });
+    const cleanup = () => { if (killTimer) clearTimeout(killTimer); signal?.removeEventListener('abort', handleAbort); rl.close(); };
+    child.on('error', (err) => { cleanup(); reject(err); });
     child.on('close', (exitCode) => {
-      if (killTimer) clearTimeout(killTimer);
-      if (signal) signal.removeEventListener('abort', handleAbort);
-      rl.close();
-
+      cleanup();
+      const fr = acc.finalResult;
       resolve({
-        conversationId: resolvedConvId || finalResult?.conversationId || '',
-        response: (finalResult?.response || accumulatedText || '').trim(),
-        status: aborted ? 'ABORTED' : finalResult?.status || (exitCode === 0 ? 'SUCCESS' : 'ERROR'),
-        finishedReason: finalResult?.finishedReason || '',
-        error: finalResult?.error || '',
-        durationSeconds: finalResult?.durationSeconds ?? null,
-        usage: finalResult?.usage || null,
-        toolsUsed,
-        toolErrors,
+        conversationId: acc.resolvedConvId || fr?.conversationId || '',
+        response: (fr?.response || acc.accumulatedText || '').trim(),
+        status: aborted ? 'ABORTED' : fr?.status || (exitCode === 0 ? 'SUCCESS' : 'ERROR'),
+        finishedReason: fr?.finishedReason || '',
+        error: fr?.error || '',
+        durationSeconds: fr?.durationSeconds ?? null,
+        usage: fr?.usage || null,
+        toolsUsed: acc.toolsUsed,
+        toolErrors: acc.toolErrors,
         stderr: stderr.trim(),
         exitCode: exitCode ?? -1,
         aborted,
+        compacted: acc.compacted,
       });
     });
   });
 }
 
-export function listAgyModels(config, { timeoutMs = 15_000 } = {}) {
+export function execAgyCommand(config, args, { timeoutMs = 15_000, label = `agy ${args[0] || ''}` } = {}) {
   return new Promise((resolve, reject) => {
     const agyBin = config?.agy?.bin?.trim() || detectAgyBin();
-    if (!agyBin) {
-      reject(new Error('Could not find `agy` binary.'));
-      return;
-    }
-    const child = spawn(agyBin, ['models'], {
-      env: buildChildEnv(config, agyBin),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      ...getWindowsSpawnOpts(agyBin),
-    });
+    if (!agyBin) return reject(new Error('Could not find `agy` binary.'));
+    const effectiveTimeout = Math.max(2000, Number(timeoutMs) || 15_000);
+    const child = spawn(agyBin, args, { env: buildChildEnv(config, agyBin), stdio: ['ignore', 'pipe', 'pipe'], ...getWindowsSpawnOpts(agyBin) });
     let stdout = '';
     let stderr = '';
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Ignore kill failures
-      }
-      reject(new Error(`agy models timed out after ${Math.round(timeoutMs / 1000)}s`));
-    }, Math.max(2000, Number(timeoutMs) || 15_000));
-    timer.unref();
-
-    child.stdout.on('data', (d) => {
-      stdout += d.toString('utf8');
-    });
-    child.stderr.on('data', (d) => {
-      stderr += d.toString('utf8');
-    });
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      if (settled) return;
-      settled = true;
-      reject(err);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (settled) return;
-      settled = true;
-      if (code !== 0 && !stdout.trim()) {
-        reject(new Error(stderr.trim() || `agy models exited with code ${code}`));
-        return;
-      }
-      resolve(
-        stdout
-          .split('\n')
-          .map((l) => l.trim())
-          .filter((l) => l && !l.startsWith('Fetching available models')),
-      );
-    });
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      reject(new Error(`${label} timed out after ${Math.round(effectiveTimeout / 1000)}s`));
+    }, effectiveTimeout);
+    timer.unref?.();
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { if (stderr.length < 8192) stderr += d.toString('utf8'); });
+    child.on('error', (err) => { clearTimeout(timer); if (!settled) { settled = true; reject(err); } });
+    child.on('close', (code) => { clearTimeout(timer); if (!settled) { settled = true; resolve({ code: code ?? -1, stdout, stderr }); } });
   });
+}
+
+export async function listAgyModels(config, { timeoutMs = 15_000, forceRefresh = false } = {}) {
+  const agyBin = config?.agy?.bin?.trim() || detectAgyBin();
+  const key = `${agyBin}|${config?.agy?.proxy || ''}`;
+  const cached = !forceRefresh ? modelsCache.get(key) : null;
+  if (cached && Date.now() - cached.ts < MODELS_CACHE_TTL_MS) return [...cached.models];
+  if (!forceRefresh && modelsInFlight.has(key)) return [...(await modelsInFlight.get(key))];
+
+  const promise = (async () => {
+    const { code, stdout, stderr } = await execAgyCommand(config, ['models'], { timeoutMs, label: 'agy models' });
+    if (code !== 0 && !stdout.trim()) throw new Error(stderr.trim() || `agy models exited with code ${code}`);
+    const models = stdout.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('Fetching available models'));
+    if (models.length > 0) modelsCache.set(key, { ts: Date.now(), models });
+    return models;
+  })();
+  modelsInFlight.set(key, promise);
+  try { return [...(await promise)]; } finally { modelsInFlight.delete(key); }
 }

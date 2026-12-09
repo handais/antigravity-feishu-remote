@@ -71,6 +71,7 @@ export function seedDefaultTestConfig(workDir, overrides = {}) {
       proxy: '',
       timeoutSeconds: 120,
       maxConcurrentRuns: 4,
+      warmSessionPool: false,
       ...(overrides.agy || {}),
     },
     notifications: {

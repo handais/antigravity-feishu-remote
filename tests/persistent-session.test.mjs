@@ -548,7 +548,7 @@ if (args.includes('--input-format')) {
       assert.notEqual(infoAfterBlank.pid, infoBefore.pid, 'Blank conversationId must spawn a fresh process');
       assert.equal(rBlank.response, 'fresh turn ok');
 
-      // Per-turn timeout aborts a hung turn inside persistent pool
+      // Per-turn timeout rejects a hung turn as timeout ERROR (not user ABORTED)
       const rTimedOut = await pool.runTurn({
         runKey: 'key_timeout_1',
         prompt: 'hang_turn',
@@ -556,8 +556,11 @@ if (args.includes('--input-format')) {
         timeoutSeconds: 0.25,
         config: cfg,
       });
-      assert.equal(rTimedOut.aborted, true);
-      assert.equal(rTimedOut.status, 'ABORTED');
+      assert.equal(rTimedOut.aborted, false);
+      assert.equal(rTimedOut.timedOut, true);
+      assert.equal(rTimedOut.status, 'ERROR');
+      assert.equal(rTimedOut.exitCode, 124);
+      assert.match(rTimedOut.finishedReason, /timed out/i);
 
       pool.disposeAll({ immediate: true });
     }

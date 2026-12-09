@@ -428,6 +428,26 @@ try {
   assert.equal(postParsed.text, '日报\n内容');
   assert.equal(postParsed.attachments.length, 1);
 
+  const postWithFilesParsed = extractInboundMessage({
+    message_type: 'post',
+    content: JSON.stringify({
+      title: '',
+      content: [[{ tag: 'text', text: '附带压缩包' }]],
+      files: [
+        { file_key: 'file_v3_test', file_name: 'demo.zip', is_folder: false },
+        { file_key: 'folder_skip', file_name: 'dir', is_folder: true },
+      ],
+    }),
+  });
+  assert.equal(postWithFilesParsed.text, '附带压缩包');
+  assert.equal(postWithFilesParsed.attachments.length, 1);
+  assert.deepEqual(postWithFilesParsed.attachments[0], {
+    kind: 'file',
+    resourceType: 'file',
+    fileKey: 'file_v3_test',
+    fileName: 'demo.zip',
+  });
+
   const todoFullParsed = extractInboundMessage({
     message_type: 'todo',
     content: JSON.stringify({

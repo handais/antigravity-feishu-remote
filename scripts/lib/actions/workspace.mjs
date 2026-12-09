@@ -30,89 +30,44 @@ import {
   getOrCreateChatState,
   normalizeTempMinutes,
   parseSessionKey,
+  resetChatToNewSession,
+  respondCardOrSend,
   toastCardResponse,
+  togglePinFavoriteDir,
 } from '../bridge-helpers.mjs';
 
 export async function handleWorkspaceAndSessionAction(actionCtx) {
-  const {
-    client,
-    activeRuns,
-    runner,
-    config,
-    state,
-    chatState,
-    openId,
-    targetChatId,
-    openMessageId,
-    threadRootId,
-    runKey,
-    value,
-    cmd,
-    arg,
-    inplace,
-    sendToTarget,
-    renderPanel,
-  } = actionCtx;
+  const { client, activeRuns, runner, config, state, chatState, openId, targetChatId, openMessageId, threadRootId, runKey, value, cmd, arg, inplace, sendToTarget, renderPanel } = actionCtx;
+  const mutateChat = (fn) => updateState((latest) => {
+    const targetChat = getOrCreateChatState(latest, runKey, config);
+    fn(targetChat, latest);
+    Object.assign(chatState, targetChat);
+  });
 
   if (cmd === 'panel' || cmd === 'status') {
-    if (inplace) {
-      return toastCardResponse('info', '已刷新控制面板', renderPanel());
-    }
-    void sendToTarget(renderPanel()).catch((err) => {
-      console.error('[feishu-remote] send panel card error:', err.message);
-    });
-    return toastCardResponse('info', '已打开控制面板');
+    return respondCardOrSend({ inplace, sendToTarget, card: renderPanel(), inplaceToast: '已刷新控制面板', sendToast: '已打开控制面板', errLabel: 'send panel card' });
   }
-
   if (cmd === 'help') {
-    const card = buildPanelHelpCard();
-    if (inplace) {
-      return toastCardResponse('info', '控制面板功能说明', card);
-    }
-    void sendToTarget(card).catch((err) => {
-      console.error('[feishu-remote] send help card error:', err.message);
-    });
-    return toastCardResponse('info', '已打开面板功能说明');
+    return respondCardOrSend({ inplace, sendToTarget, card: buildPanelHelpCard(), inplaceToast: '控制面板功能说明', sendToast: '已打开面板功能说明', errLabel: 'send help card' });
   }
-
   if (cmd === 'help_commands') {
-    const card = buildCard({
-      title: '📖 全部斜杠指令',
-      template: 'blue',
-      markdown: formatHelpMarkdown(),
-      buttonRows: [[
-        { label: '📘 面板按钮说明', type: 'primary', value: { cmd: 'help', inplace: true } },
-        { label: '🧩 命令', value: { cmd: 'skills_menu', inplace: true } },
-        { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } },
-      ]],
-      footer: '所有指令均可在私聊或话题群直接发送',
+    return respondCardOrSend({
+      inplace, sendToTarget, inplaceToast: '全部斜杠指令', sendToast: '已打开斜杠指令说明', errLabel: 'send commands help card',
+      card: buildCard({
+        title: '📖 全部斜杠指令', template: 'blue', markdown: formatHelpMarkdown(),
+        buttonRows: [[{ label: '📘 面板按钮说明', type: 'primary', value: { cmd: 'help', inplace: true } }, { label: '🧩 命令', value: { cmd: 'skills_menu', inplace: true } }, { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } }]],
+        footer: '所有指令均可在私聊或话题群直接发送',
+      }),
     });
-    if (inplace) {
-      return toastCardResponse('info', '全部斜杠指令', card);
-    }
-    void sendToTarget(card).catch((err) => {
-      console.error('[feishu-remote] send commands help card error:', err.message);
-    });
-    return toastCardResponse('info', '已打开斜杠指令说明');
   }
-
   if (cmd === 'skills_menu') {
     const activePending = getActivePendingCommand(chatState);
-    if (!activePending && chatState.pendingCommand) {
-      updateState((latest) => {
-        getOrCreateChatState(latest, runKey, config).pendingCommand = null;
-      });
-      chatState.pendingCommand = null;
-    }
+    if (!activePending && chatState.pendingCommand) mutateChat((c) => { c.pendingCommand = null; });
     const skillPage = Math.max(0, Math.floor(Number(value?.skillPage || 0)));
-    const card = buildAgySkillsCard({ pendingCommand: activePending, skillPage });
-    if (inplace) {
-      return toastCardResponse('info', 'agy 命令与本机技能', card);
-    }
-    void sendToTarget(card).catch((err) => {
-      console.error('[feishu-remote] send skills card error:', err.message);
+    return respondCardOrSend({
+      inplace, sendToTarget, inplaceToast: 'agy 命令与本机技能', sendToast: '已打开命令与技能菜单', errLabel: 'send skills card',
+      card: buildAgySkillsCard({ pendingCommand: activePending, skillPage }),
     });
-    return toastCardResponse('info', '已打开命令与技能菜单');
   }
 
   if (cmd === 'arm_cmd') {
@@ -252,206 +207,81 @@ export async function handleWorkspaceAndSessionAction(actionCtx) {
   }
 
   if (cmd === 'effort_menu') {
-    const card = buildEffortCard(chatState.effort || config.agy.defaultEffort || '');
-    if (inplace) {
-      return toastCardResponse('info', '推理强度设置', card);
-    }
-    void sendToTarget(card).catch((err) => {
-      console.error('[feishu-remote] send effort card error:', err.message);
-    });
-    return toastCardResponse('info', '已打开推理强度设置');
+    return respondCardOrSend({ inplace, sendToTarget, card: buildEffortCard(chatState.effort || config.agy.defaultEffort || ''), inplaceToast: '推理强度设置', sendToast: '已打开推理强度设置', errLabel: 'send effort card' });
   }
 
   if (cmd === 'effort') {
     const normalized = arg.trim().toLowerCase();
-    if (normalized && normalized !== 'default' && !VALID_EFFORTS.includes(normalized)) {
-      return toastCardResponse('error', `无效推理强度：${arg}`);
-    }
-    updateState((latest) => {
-      const targetChat = getOrCreateChatState(latest, runKey, config);
-      targetChat.effort = normalized === 'default' || !normalized ? '' : normalized;
-      Object.assign(chatState, targetChat);
-    });
-    return toastCardResponse(
-      'success',
-      `已切换推理强度为 ${chatState.effort || 'default'}`,
-      inplace ? renderPanel() : null,
-    );
+    if (normalized && normalized !== 'default' && !VALID_EFFORTS.includes(normalized)) return toastCardResponse('error', `无效推理强度：${arg}`);
+    mutateChat((c) => { c.effort = normalized === 'default' || !normalized ? '' : normalized; });
+    return toastCardResponse('success', `已切换推理强度为 ${chatState.effort || 'default'}`, inplace ? renderPanel() : null);
   }
 
-  if (cmd === 'cd') {
+  if (cmd === 'cd' || cmd === 'dir_nav') {
     const targetDir = expandHomePath(arg, chatState.cwd);
     try {
-      const stat = fs.statSync(targetDir);
-      if (!stat.isDirectory()) {
-        return toastCardResponse('error', '目标路径不是文件夹');
-      }
-      updateState((latest) => {
-        const targetChat = getOrCreateChatState(latest, runKey, config);
-        targetChat.cwd = targetDir;
-        if (threadRootId && targetChatId) {
-          getOrCreateChatState(latest, targetChatId, config).cwd = targetDir;
-        }
-        Object.assign(chatState, targetChat);
+      if (!fs.statSync(targetDir).isDirectory()) return toastCardResponse('error', '目标路径不是文件夹');
+      mutateChat((c, latest) => {
+        c.cwd = targetDir;
+        if (threadRootId && targetChatId) getOrCreateChatState(latest, targetChatId, config).cwd = targetDir;
       });
-      return toastCardResponse(
-        'success',
-        `已切换目录到 ${path.basename(targetDir) || targetDir}`,
-        inplace ? renderPanel() : null,
-      );
+      const base = path.basename(targetDir) || targetDir;
+      if (cmd === 'dir_nav') return toastCardResponse('success', `已进入 ${base}`, buildDirsCard({ chatState, config }));
+      return toastCardResponse('success', `已切换目录到 ${base}`, inplace ? renderPanel() : null);
     } catch (err) {
-      return toastCardResponse('error', `切换目录失败：${err.message}`);
+      return toastCardResponse('error', `${cmd === 'dir_nav' ? '进入目录' : '切换目录'}失败：${err.message}`);
     }
   }
 
   if (cmd === 'pin' || cmd === 'pin_in_dirs') {
-    const resolved = path.resolve(chatState.cwd);
-    const canonicalCurrent = canonicalizeDirPath(resolved);
-    const existing = Array.isArray(config.agy.favoriteDirs)
-      ? config.agy.favoriteDirs.map((d) => path.resolve(d))
-      : [];
-    const hasMatch = existing.some((d) => canonicalizeDirPath(d) === canonicalCurrent);
-    let actionLabel = '';
-    let nextFavorites;
-    if (hasMatch) {
-      nextFavorites = existing.filter((d) => canonicalizeDirPath(d) !== canonicalCurrent);
-      actionLabel = '已取消收藏当前目录';
-    } else {
-      nextFavorites = [resolved, ...existing];
-      actionLabel = '已收藏到快捷目录';
-    }
-    updateConfig((c) => {
-      c.agy.favoriteDirs = nextFavorites;
-    });
-    config.agy.favoriteDirs = nextFavorites;
-    const page = Number(value?.page || 0);
-    if (cmd === 'pin_in_dirs') {
-      return toastCardResponse('success', actionLabel, buildDirsCard({ chatState, config, page }));
-    }
-    return toastCardResponse('success', actionLabel, inplace ? renderPanel() : null);
+    const { removed } = togglePinFavoriteDir(updateConfig, config, chatState.cwd, canonicalizeDirPath);
+    const label = removed ? '已取消收藏当前目录' : '已收藏到快捷目录';
+    if (cmd === 'pin_in_dirs') return toastCardResponse('success', label, buildDirsCard({ chatState, config, page: Number(value?.page || 0) }));
+    return toastCardResponse('success', label, inplace ? renderPanel() : null);
   }
 
   if (cmd === 'dirs') {
-    if (value?.showHidden !== undefined) {
-      updateState((latest) => {
-        const targetChat = getOrCreateChatState(latest, runKey, config);
-        targetChat.showHiddenDirs = Boolean(value.showHidden);
-        Object.assign(chatState, targetChat);
-      });
-    }
-    const page = Number(value?.page || 0);
-    const card = buildDirsCard({ chatState, config, page });
-    if (inplace) {
-      const toastMsg = value?.showHidden !== undefined
-        ? chatState.showHiddenDirs
-          ? '👁️ 已开启显示隐藏目录'
-          : '🙈 已隐藏点开头目录'
-        : value?.page !== undefined
-          ? '已切换目录页'
-          : '目录浏览';
-      return toastCardResponse('info', toastMsg, card);
-    }
-    void sendToTarget(card).catch((err) => {
-      console.error('[feishu-remote] send dirs card error:', err.message);
-    });
-    return toastCardResponse('info', '已打开目录浏览');
-  }
-
-  if (cmd === 'dir_nav') {
-    const targetDir = expandHomePath(arg, chatState.cwd);
-    try {
-      const stat = fs.statSync(targetDir);
-      if (!stat.isDirectory()) {
-        return toastCardResponse('error', '目标路径不是文件夹');
-      }
-      updateState((latest) => {
-        const targetChat = getOrCreateChatState(latest, runKey, config);
-        targetChat.cwd = targetDir;
-        if (threadRootId && targetChatId) {
-          getOrCreateChatState(latest, targetChatId, config).cwd = targetDir;
-        }
-        Object.assign(chatState, targetChat);
-      });
-      return toastCardResponse(
-        'success',
-        `已进入 ${path.basename(targetDir) || targetDir}`,
-        buildDirsCard({ chatState, config }),
-      );
-    } catch (err) {
-      return toastCardResponse('error', `进入目录失败：${err.message}`);
-    }
+    if (value?.showHidden !== undefined) mutateChat((c) => { c.showHiddenDirs = Boolean(value.showHidden); });
+    const toastMsg = value?.showHidden !== undefined
+      ? (chatState.showHiddenDirs ? '👁️ 已开启显示隐藏目录' : '🙈 已隐藏点开头目录')
+      : value?.page !== undefined ? '已切换目录页' : '目录浏览';
+    return respondCardOrSend({ inplace, sendToTarget, card: buildDirsCard({ chatState, config, page: Number(value?.page || 0) }), inplaceToast: toastMsg, sendToast: '已打开目录浏览', errLabel: 'send dirs card' });
   }
 
   if (cmd === 'stop') {
     const running = runKey ? activeRuns.get(runKey) : null;
-    if (!running) {
-      return toastCardResponse('info', '当前没有运行中的任务', inplace ? renderPanel() : null);
-    }
+    if (!running) return toastCardResponse('info', '当前没有运行中的任务', inplace ? renderPanel() : null);
     running.controller.abort();
     return toastCardResponse('warning', '🛑 已发送中止信号', inplace ? renderPanel() : null);
   }
 
   if (cmd === 'use') {
-    if (!arg) {
-      return toastCardResponse('error', '缺少会话 ID');
-    }
-    const scope = String(value?.scope || chatState.lastSessionsScope || 'all').trim().toLowerCase() === 'current'
-      ? 'current'
-      : 'all';
+    if (!arg) return toastCardResponse('error', '缺少会话 ID');
+    const scope = String(value?.scope || chatState.lastSessionsScope || 'all').trim().toLowerCase() === 'current' ? 'current' : 'all';
     const allSessions = collectFeishuSessions(state, runKey, { scope: 'all', limit: 50 });
     const matched = allSessions.find((s) => s.id === arg || s.id.startsWith(arg)) || null;
     const resolvedId = matched?.id || arg;
-    if (!isSafeCliConversationId(resolvedId)) {
-      return toastCardResponse('error', '无效会话 ID 格式');
-    }
+    if (!isSafeCliConversationId(resolvedId)) return toastCardResponse('error', '无效会话 ID 格式');
     runner?.releasePersistentSession?.(runKey);
     let cwdSynced = '';
     if (matched && matched.sourceKind !== 'current' && matched.cwd) {
-      try {
-        if (fs.existsSync(matched.cwd) && fs.statSync(matched.cwd).isDirectory()) {
-          cwdSynced = matched.cwd;
-        }
-      } catch {
-        // Ignore inaccessible cwd
-      }
+      try { if (fs.statSync(matched.cwd).isDirectory()) cwdSynced = matched.cwd; } catch {}
     }
-    let nextStateSnapshot = state;
-    nextStateSnapshot = updateState((latest) => {
+    const nextStateSnapshot = updateState((latest) => {
       const targetChat = getOrCreateChatState(latest, runKey, config);
+      resetChatToNewSession(targetChat);
       targetChat.conversationId = resolvedId;
-      targetChat.persistentSession = false;
-      targetChat.pendingHandoff = null;
-      targetChat.pendingCommand = null;
-      targetChat.originDesktopSession = null;
-      targetChat.lastTurnArtifacts = null;
-      targetChat.topicClosed = false;
-      if (cwdSynced) {
-        targetChat.cwd = cwdSynced;
-      }
+      if (cwdSynced) targetChat.cwd = cwdSynced;
       Object.assign(chatState, targetChat);
     });
-    return toastCardResponse(
-      'success',
-      `已切换到会话 ${resolvedId.slice(0, 8)}`,
-      inplace ? buildSessionsCard(chatState, { state: nextStateSnapshot, sessionKey: runKey, scope }) : null,
-    );
+    return toastCardResponse('success', `已切换到会话 ${resolvedId.slice(0, 8)}`, inplace ? buildSessionsCard(chatState, { state: nextStateSnapshot, sessionKey: runKey, scope }) : null);
   }
 
   if (cmd === 'model') {
     const cleanModel = arg.trim();
-    if (cleanModel && cleanModel !== 'default' && !isValidModelName(cleanModel)) {
-      return toastCardResponse('error', '无效模型名称格式');
-    }
-    updateState((latest) => {
-      const targetChat = getOrCreateChatState(latest, runKey, config);
-      targetChat.model = cleanModel === 'default' || !cleanModel ? '' : cleanModel;
-      Object.assign(chatState, targetChat);
-    });
-    return toastCardResponse(
-      'success',
-      `已切换模型为 ${chatState.model || 'default'}`,
-      inplace ? renderPanel() : null,
-    );
+    if (cleanModel && cleanModel !== 'default' && !isValidModelName(cleanModel)) return toastCardResponse('error', '无效模型名称格式');
+    mutateChat((c) => { c.model = cleanModel === 'default' || !cleanModel ? '' : cleanModel; });
+    return toastCardResponse('success', `已切换模型为 ${chatState.model || 'default'}`, inplace ? renderPanel() : null);
   }
 
   if (cmd === 'sessions') {
@@ -461,16 +291,12 @@ export async function handleWorkspaceAndSessionAction(actionCtx) {
       targetChat.lastSessionsScope = scope;
       Object.assign(chatState, targetChat);
     });
-    const card = buildSessionsCard(chatState, { state: nextStateSnapshot, sessionKey: runKey, scope });
     const isTopic = Boolean(parseSessionKey(runKey).threadRootId);
     const scopeLabel = scope === 'current' ? (isTopic ? '本话题会话' : '本窗口会话') : '全部飞书会话';
-    if (inplace) {
-      return toastCardResponse('info', scopeLabel, card);
-    }
-    void sendToTarget(card).catch((err) => {
-      console.error('[feishu-remote] send sessions card error:', err.message);
+    return respondCardOrSend({
+      inplace, sendToTarget, inplaceToast: scopeLabel, sendToast: `已打开${scopeLabel}`, errLabel: 'send sessions card',
+      card: buildSessionsCard(chatState, { state: nextStateSnapshot, sessionKey: runKey, scope }),
     });
-    return toastCardResponse('info', `已打开${scopeLabel}`);
   }
 
   if (cmd === 'models') {
@@ -479,23 +305,12 @@ export async function handleWorkspaceAndSessionAction(actionCtx) {
         const rawCard = buildModelsCard(models, chatState.model);
         const card = threadRootId ? stampCardThreadRoot(rawCard, threadRootId) : rawCard;
         if (inplace && openMessageId) {
-          try {
-            await patchCard(client, { messageId: openMessageId, card });
-            return;
-          } catch {
-            // Fallback to sending a new card
-          }
+          try { await patchCard(client, { messageId: openMessageId, card }); return; } catch {}
         }
         await sendToTarget(card);
       })
-      .catch((err) => sendToTarget(buildCard({
-        title: '❌ 查询模型失败',
-        template: 'red',
-        markdown: String(err.message || err),
-      })))
-      .catch((err) => {
-        console.error('[feishu-remote] send models card error:', err.message);
-      });
+      .catch((err) => sendToTarget(buildCard({ title: '❌ 查询模型失败', template: 'red', markdown: String(err.message || err) })))
+      .catch((err) => console.error('[feishu-remote] send models card error:', err.message));
     return toastCardResponse('info', '正在获取模型列表...');
   }
 
