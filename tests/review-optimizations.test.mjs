@@ -35,7 +35,7 @@ function waitUntil(predicate, timeoutMs = 6000) {
 }
 
 describe('feishu-remote review optimizations regressions', () => {
-  let activeRunner = null;
+  const runners = [];
 
   before(() => {
     seedDefaultTestConfig(env.workDir, { agy: { warmSessionPool: true } });
@@ -45,8 +45,9 @@ describe('feishu-remote review optimizations regressions', () => {
     saveState(st);
   });
 
-  after(() => {
-    activeRunner?.sessionPool?.disposeAll?.({ immediate: true, force: true });
+  after(async () => {
+    for (const r of runners) r?.sessionPool?.disposeAll?.({ immediate: true, force: true });
+    await new Promise((r) => setTimeout(r, 100));
     env.cleanup();
   });
 
@@ -73,7 +74,7 @@ rl.on('line', (line) => {
     const chatQueues = new Map();
     const lastTaskByChat = new Map();
     const runner = createTaskRunner({ client, activeRuns, chatQueues, lastTaskByChat });
-    activeRunner = runner;
+    runners.push(runner);
 
     const runPromise = runner.executePrompt({
       text: 'long turn',
@@ -143,7 +144,7 @@ rl.on('line', (line) => {
     const activeRuns = new Map();
     const chatQueues = new Map([['oc_async_2', [{ id: 'qp1', queuedAt: Date.now(), payload: { text: 'promoted', chatId: 'oc_async_2', openId: 'ou_test_owner', sessionKey: 'oc_async_2', config: loadConfig() } }]]]);
     const runner = createTaskRunner({ client, activeRuns, chatQueues, lastTaskByChat: new Map() });
-    activeRunner = runner;
+    runners.push(runner);
 
     await runner.executePrompt({
       text: '/schedule 1m ping',

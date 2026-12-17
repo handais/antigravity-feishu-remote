@@ -39,7 +39,7 @@ export function createTestEnv(prefix = 'feishu-remote-suite-') {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
-      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }

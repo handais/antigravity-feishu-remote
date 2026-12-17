@@ -109,11 +109,16 @@ const resolveProxyFromConfig = (config) => {
   try { return String((config || loadConfig())?.agy?.proxy || '').trim(); } catch { return ''; }
 };
 
+const canonicalPath = (p) => {
+  const rp = (fs.realpathSync.native || fs.realpathSync)(p);
+  return process.platform === 'win32' ? rp.toLowerCase() : rp;
+};
+
 export async function checkPluginUpdateAsync({ pluginRoot = getPluginRoot(), config = null, fetchRelease = null, skipFetch = false } = {}) {
   const resolvedRoot = path.resolve(pluginRoot), meta = readLocalPluginMeta(resolvedRoot), proxy = resolveProxyFromConfig(config);
   const releaseP = (typeof fetchRelease === 'function' ? fetchRelease : fetchLatestGithubRelease)({ repoSlug: meta.repoSlug, proxy }).catch((e) => ({ release: null, error: String(e?.message || e).slice(0, 200) }));
   let installType = 'archive';
-  try { if (fs.realpathSync(await execGit(resolvedRoot, ['rev-parse', '--show-toplevel'])) === fs.realpathSync(resolvedRoot)) installType = 'git'; } catch {}
+  try { const top = await execGit(resolvedRoot, ['rev-parse', '--show-toplevel']); if (top && canonicalPath(top) === canonicalPath(resolvedRoot)) installType = 'git'; } catch {}
 
   let branch = '', localCommit = '', remoteCommit = '', remoteVersion = '', upstreamRef = '', aheadCount = 0, behindCount = 0, isDirty = false, dirtyFiles = [], incomingCommits = [], gitFetchError = '';
   if (installType === 'git') {
