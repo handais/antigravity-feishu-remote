@@ -15,7 +15,7 @@
 
 # Antigravity Feishu Remote — Feishu / Lark Remote Control & MCP Plugin for Google Antigravity
 
-Control your local **Google Antigravity (`agy`)** CLI and Desktop IDE directly from **Feishu** or **Lark** (mobile or desktop) over a **WebSocket long connection**—no public IP, reverse proxy, FRP tunnel, or webhook server required. Designed for remote AI coding and agent orchestration on the go, it bundles **CardKit 2.0** typewriter streaming, Topic Group parallel threads, `/guard` high-risk command approval, **bidirectional Desktop ⇄ Mobile session handoff** (`/desktop`, `/handoff`, `feishu_read_mobile_session`), **safe in-chat self-updates & mobile self-iteration** (`/update`, `/reload`, snapshot `/rollback`), an official **Feishu MCP Server** (`tools`), and a `Stop` completion notification hook.
+Control your local **Google Antigravity (`agy`)** CLI and Desktop IDE directly from **Feishu** or **Lark** (mobile or desktop) over a **WebSocket long connection**—no public IP, reverse proxy, FRP tunnel, or webhook server required. Designed for remote AI coding and agent orchestration on the go, it bundles **CardKit 2.0** typewriter streaming, Topic Group parallel threads, `/guard` high-risk command approval, **bidirectional Desktop ⇄ Mobile session handoff** (`/desktop`, `/handoff`, `feishu_read_mobile_session`), **safe in-chat self-updates & mobile self-iteration** (`/update`, `/reload`, snapshot `/rollback`), an official **Feishu MCP Server** (`tools`), and a `Stop` completion notification hook. Pair it with [**`antigravity-mac-control` v2.0**](https://github.com/handais/antigravity-mac-control) to automate native macOS desktop apps in the background (zero cursor hijack) and send screenshots straight back to Feishu.
 
 ---
 
@@ -227,13 +227,13 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs pack --out ~/Desktop
 
 The generated archive excludes `node_modules`, `.git`, and `~/.config/antigravity-feishu/`, so it contains zero personal credentials.
 
-## Companion Plugin: `mac-control`
+## Companion Plugin: `mac-control` v2.0
 
-Need to drive native macOS desktop apps from Feishu/Lark on your phone (e.g., reloading an Obsidian plugin, clicking UI buttons, and sending a screenshot back)? Pair `feishu-remote` with [**`antigravity-mac-control`**](https://github.com/handais/antigravity-mac-control):
+Need to drive native macOS desktop apps from Feishu/Lark on your phone without disturbing local desktop work? Pair `feishu-remote` with [**`antigravity-mac-control` v2.0**](https://github.com/handais/antigravity-mac-control):
 
-1. Send a desktop instruction from mobile Feishu;
-2. Local Antigravity executes native app CLIs + `mac-control` GUI actions with Retina 2x coordinate mapping, CJK IME paste protection, live click-through Swift HUD feedback, and automatic modifier cleanup;
-3. `feishu-remote`'s `feishu_send_file` MCP tool delivers the captured PNG screenshot straight back to your phone.
+1. Send a desktop instruction from mobile Feishu (e.g., *"Reload my Obsidian plugin, click the new button, and send me a screenshot"*);
+2. Local Antigravity runs native app CLIs or `mac-control` v2.0's **native Swift background engine** (~94ms `ScreenCaptureKit` capture even for occluded windows, zero-focus `AXUIElement` actions, `CGEvent.postToPid` background input, `batch` execution, and quiet Swift HUD);
+3. `feishu-remote`'s `feishu_send_file` MCP tool delivers the captured Retina screenshot straight back to your phone.
 
 ---
 
@@ -251,6 +251,13 @@ Need to drive native macOS desktop apps from Feishu/Lark on your phone (e.g., re
 ---
 
 ## FAQ
+
+### How does `antigravity-feishu-remote` differ from Google Antigravity's built-in browser Remote Control?
+
+Antigravity's built-in Remote Control connects through `antigravity.google.com` in a web browser, whereas `antigravity-feishu-remote` embeds your local `agy` workflow directly inside **Feishu / Lark**:
+- **Topic-thread concurrency & CardKit 2.0**: Run isolated tasks per Topic Group thread with live streaming cards, Diff buttons, and `/ps` live monitoring;
+- **Enterprise Feishu/Lark tools**: Read and write Feishu Docx/comments and Task v2 natively inside the same chat;
+- **Proactive away alerts & `/guard`**: Automatically push desktop completions when you step away (`--notify-mode away`), block risky shell commands with fail-closed mobile approval cards, and pair with `antigravity-mac-control` v2.0 for background macOS app automation.
 
 ### How do I remotely control Google Antigravity from Feishu or Lark without a public IP?
 

@@ -24,6 +24,7 @@
 > **免公网 IP · 免内网穿透 · 零泄密隔离**  
 > **`antigravity-feishu-remote`** 是面向 **Google Antigravity（反重力、`agy`）** 的开源飞书 / Lark 远程控制与 MCP 插件。通过飞书 **WebSocket 长连接**，让你在手机（Android / iOS）或桌面端飞书里随时指挥本机 AI 编码助手——支持 **CardKit 2.0 打字机流式卡片**、单群多话题并发隔离、`/guard` 高危命令飞书审批、**电脑 ⇄ 手机双向会话接力**、飞书云文档 / Task v2 读写，以及插件自带的**检查更新与防变砖快照回滚**。  
 > **TL;DR (English)**: *`antigravity-feishu-remote` is a zero-public-IP Feishu / Lark WebSocket remote control and MCP Server plugin for **Google Antigravity (`agy`)**. It streams live CardKit 2.0 coding cards to your phone, isolates concurrent threads per Topic Group, enforces fail-closed mobile approval for risky shell commands (`/guard`), syncs Desktop ⇄ Mobile sessions, and includes safe in-app self-updates with automatic rollback snapshots.*  
+> 搭配同作者 [**`antigravity-mac-control` v2.0**](https://github.com/handais/antigravity-mac-control) 插件，还能让本机 AI 在后台无打扰地操控 macOS 原生应用（`ScreenCaptureKit` 抓帧、`AXUIElement` / `postToPid` 不抢鼠标），并直接把高清截图回传飞书。  
 > 个人 `App Secret` 与白名单严格保存在 `~/.config/antigravity-feishu/`（Windows 为 `%USERPROFILE%\.config\antigravity-feishu\`，`0600` 权限），插件目录零密钥，打包即可安全分享给朋友。
 
 ---
@@ -461,17 +462,25 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs pack --out ~/Desktop
 
 ---
 
-## 五、黄金搭档：搭配 `mac-control` 操控 Mac 桌面
+## 五、黄金搭档：搭配 `mac-control` 后台无打扰控 Mac 桌面
 
-如果你需要在手机飞书里进一步操控 macOS 原生桌面软件（例如让本机 Antigravity 操作 Obsidian、微信或其它客户端并截屏回传），推荐配合同作者的 [**`antigravity-mac-control`**](https://github.com/handais/antigravity-mac-control) 插件一起使用：
+如果你需要在手机飞书里进一步操控 macOS 原生桌面软件（例如让本机 Antigravity 操作 Obsidian、微信或其它客户端并截屏回传），推荐配合同作者的 [**`antigravity-mac-control` v2.0**](https://github.com/handais/antigravity-mac-control) 插件一起使用：
 
 1. 在手机飞书给机器人下达桌面任务（如「帮我打开 Obsidian 重载插件并截张图发我」）；
-2. 本机 Antigravity 自动按 `mac-control` 的 CLI 优先策略完成交互，并用 Retina 自适应截屏抓取桌面画面（自带无焦点实时透明 HUD 与修饰键自动复位）；
-3. 再通过 `feishu-remote` 自带的 `feishu_send_file` MCP 工具，把桌面截图直接回传到手机飞书。
+2. 本机 Antigravity 优先通过 `mac-control` v2.0 的 **原生 Swift 后台引擎**（`ScreenCaptureKit` 94ms 后台抓帧、`AXUIElement` 无焦点点击、`CGEvent.postToPid` 后台输入、`batch` 复合动作 + `quiet` 胶囊 HUD）静默完成操作，**不抢占你电脑前正在使用的鼠标和窗口焦点**；
+3. 再通过 `feishu-remote` 自带的 `feishu_send_file` MCP 工具，把高清桌面截图（`--jpeg` / `native:capture`）直接回传到手机飞书。
 
 ---
 
 ## ❓ 常见问题（FAQ）
+
+### Google Antigravity 官方已支持网页版 Remote Control，为什么还要用 `antigravity-feishu-remote`？
+
+官方 `Remote Control` 主要面向打开网页端 `antigravity.google.com` 接管会话；而 `antigravity-feishu-remote` 把整个 AI 工程流深度融入你每天在用的 **飞书 / Lark 办公工作流**：
+- **飞书原生并发与卡片交互**：话题群按楼层隔离多路任务并发、CardKit 2.0 流式卡片与一键 Diff / `/ps` 监控；
+- **云文档与待办打通**：直接读写飞书云文档/批注与 Task v2，不用切网页端；
+- **主动推与安全卡**：离开电脑自动推送桌面端成果（`--notify-mode away`），高危命令（`rm -rf` / `sudo` / 强推）自动推手机卡片审批；
+- **联动桌面操控**：配合 `antigravity-mac-control` v2.0 可直接在飞书里后台遥控本机 macOS 原生软件并回收截图。
 
 ### 如何免公网 IP 用手机飞书远程控制本机 Google Antigravity（反重力）？
 
