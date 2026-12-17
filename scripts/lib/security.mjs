@@ -68,13 +68,13 @@ function checkNormalizedPathSensitivity(normalized, cfgDirNorm) {
   return false;
 }
 
-export function isSensitiveFilePath(filePath, { realpathMemo = null } = {}) {
+export function isSensitiveFilePath(filePath, { realpathMemo = null, baseCwd = '' } = {}) {
   const raw = String(filePath || '').trim();
   if (!raw) return false;
   const cfgDirNorm = getCfgDirNorm();
   const rawNorm = normalizePosixLower(raw);
   if (checkNormalizedPathSensitivity(rawNorm, cfgDirNorm)) return true;
-  const expanded = expandHomePath(raw);
+  const expanded = expandHomePath(raw, baseCwd);
   const expNorm = normalizePosixLower(expanded);
   if (expNorm !== rawNorm && checkNormalizedPathSensitivity(expNorm, cfgDirNorm)) return true;
   const realNorm = resolveNormalizedPath(expanded, realpathMemo);
@@ -98,7 +98,7 @@ function unquoteGitPath(raw) {
   return Buffer.from(bytes).toString('utf8');
 }
 
-export function filterSensitiveGitDiff(diffText) {
+export function filterSensitiveGitDiff(diffText, { cwd = '' } = {}) {
   const raw = String(diffText || '');
   if (!raw.trim()) return { diff: '', skippedFiles: [] };
   const kept = [], skipped = new Set(), realpathMemo = new Map();
@@ -109,7 +109,7 @@ export function filterSensitiveGitDiff(diffText) {
       const quoted = line.startsWith('diff --git "');
       const aPath = quoted ? unquoteGitPath(m[1]) : m[1];
       const bPath = quoted ? unquoteGitPath(m[2]) : m[2];
-      if (isSensitiveFilePath(aPath, { realpathMemo }) || (bPath !== aPath && isSensitiveFilePath(bPath, { realpathMemo }))) {
+      if (isSensitiveFilePath(aPath, { realpathMemo, baseCwd: cwd }) || (bPath !== aPath && isSensitiveFilePath(bPath, { realpathMemo, baseCwd: cwd }))) {
         skipping = true;
         skipped.add(bPath || aPath);
         continue;

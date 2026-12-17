@@ -80,6 +80,9 @@ export async function handleTaskAndQueueAction(actionCtx) {
     queue.unshift(...queue.splice(idx, 1));
     const running = runKey ? activeRuns.get(runKey) : null;
     if (running) { running.controller.abort(); return toastCardResponse('warning', '🛑 正在中止当前任务，随后立刻执行本条指令'); }
+    if (runKey && runner.sessionPool?.isAsyncActive?.(runKey)) {
+      return toastCardResponse('warning', '⏳ 当前有后台协作唤醒正在执行，已将该任务置顶，完成后自动执行');
+    }
     if (runner.canStartImmediately && !runner.canStartImmediately(config)) return toastCardResponse('info', '⏫ 已将该任务置顶到队列首位，等待空闲并发槽位后立即执行');
     const nextItem = queue.shift();
     if (queue.length === 0) chatQueues.delete(runKey);
@@ -104,7 +107,7 @@ export async function handleTaskAndQueueAction(actionCtx) {
   if (cmd === 'stop_run') {
     const targetKey = arg.trim() || runKey, running = targetKey ? activeRuns.get(targetKey) : null;
     running?.controller.abort();
-    if (targetKey && runner?.hasPersistentSession?.(targetKey)) runner.releasePersistentSession(targetKey);
+    if (targetKey && runner?.hasPersistentSession?.(targetKey)) runner.releasePersistentSession(targetKey, { force: true, immediate: true });
     return toastCardResponse(running ? 'success' : 'info', running ? '🛑 已发送中止信号' : '该任务已不在运行中', inplace ? runningCard() : null);
   }
 

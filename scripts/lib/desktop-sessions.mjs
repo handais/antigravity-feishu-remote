@@ -77,7 +77,7 @@ function getDbStamp(dbPath) {
   } catch { return ''; }
 }
 
-function getPooledDb(dbPath, busyTimeoutMs = 1000) {
+export function getPooledDb(dbPath, busyTimeoutMs = 1000) {
   const stamp = getDbStamp(dbPath);
   if (!stamp) return null;
   if (process.platform === 'win32') {
@@ -90,13 +90,14 @@ function getPooledDb(dbPath, busyTimeoutMs = 1000) {
   if (existing) { try { existing.db.close(); } catch {} DB_POOL.delete(dbPath); }
   const db = new DatabaseSync(dbPath, { readOnly: true });
   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+  const tryPrepare = (sql) => { try { return db.prepare(sql); } catch { return null; } };
   const entry = {
     db, stamp, ephemeral: false,
-    exactStmt: db.prepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`),
-    prefixStmt: db.prepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE conversation_id LIKE ? ESCAPE '\\' ORDER BY last_modified_time DESC LIMIT 1`),
-    listAllStmt: db.prepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE COALESCE(nesting_depth, 0) = 0 ORDER BY last_modified_time DESC LIMIT 200`),
-    ftsStmt: (() => { try { return db.prepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE COALESCE(nesting_depth, 0) = 0 AND conversation_id IN (SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?) ORDER BY last_modified_time DESC LIMIT 200`); } catch { return null; } })(),
-    depthStmt: db.prepare('SELECT COALESCE(nesting_depth, 0) AS depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1'),
+    exactStmt: tryPrepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`),
+    prefixStmt: tryPrepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE conversation_id LIKE ? ESCAPE '\\' ORDER BY last_modified_time DESC LIMIT 1`),
+    listAllStmt: tryPrepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE COALESCE(nesting_depth, 0) = 0 ORDER BY last_modified_time DESC LIMIT 200`),
+    ftsStmt: tryPrepare(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE COALESCE(nesting_depth, 0) = 0 AND conversation_id IN (SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?) ORDER BY last_modified_time DESC LIMIT 200`),
+    depthStmt: tryPrepare('SELECT COALESCE(nesting_depth, 0) AS depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1'),
   };
   if (DB_POOL.size >= 16) {
     const oldestKey = DB_POOL.keys().next().value;
@@ -108,7 +109,7 @@ function getPooledDb(dbPath, busyTimeoutMs = 1000) {
   return entry;
 }
 
-const releasePooled = (pooled) => { if (pooled?.ephemeral) { try { pooled.db.close(); } catch {} } };
+export const releasePooled = (pooled) => { if (pooled?.ephemeral) { try { pooled.db.close(); } catch {} } };
 
 function setBounded(cache, key, value, max = 512) {
   if (cache.size >= max) cache.delete(cache.keys().next().value);

@@ -47,6 +47,7 @@ export function applyDesktopTakeover({ chatState, convId, fallbackCwd = '', fall
   chatState.topicClosed = false;
   chatState.persistentSession = false;
   chatState.pendingCommand = null;
+  chatState.sessionGeneration = (Number(chatState.sessionGeneration) || 0) + 1;
   if (mode === 'handoff' && resolvedDetail) {
     chatState.conversationId = '';
     chatState.lastTurnArtifacts = null;
@@ -235,77 +236,88 @@ export async function handleDesktopAction(actionCtx) {
       return toastCardResponse('warning', '尚未绑定话题群：请先把机器人拉进飞书话题群并发送一条消息，或在话题群发送 /topic set');
     }
 
-    const detail = getDesktopSessionDetail(convId);
-    const resolvedId = detail?.id || convId;
-    const rawCwd = String(value?.cwd || '').trim();
-    const summary = String(value?.summary || '').trim();
-    const title = detail?.title || summary || '(电脑端接管对话)';
-    const summarize = Boolean(value?.summarize);
-    const plainTitle = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 60) || '(电脑端接管对话)';
-    const rootCard = buildCard({
-      title: plainTitle,
-      summary: plainTitle,
-      template: 'green',
-      markdown: [
-        detail?.takeoverMode === 'native' ? '- **接管方式**：✅ **原生直连（独立话题楼）**' : '- **接管方式**：🔄 **只读摘要接管（独立话题楼）**',
-        `- **原会话 ID**：\`${resolvedId.slice(0, 8)}\`（\`${resolvedId}\`）`,
-        `- **工作目录**：\`${rawCwd || detail?.workspace || chatState.cwd}\``,
-        '- **自动回流**：后续若继续在电脑端处理此会话，完成通知会自动回到本话题楼，避免重复建楼。',
-        '',
-        '请在本话题楼内直接回复，即可推进此任务。',
-      ].join('\n'),
-      buttonRows: [[
-        { label: '⚙️ 控制面板', type: 'primary', value: { cmd: 'panel' } },
-        { label: '💻 交回电脑', value: { cmd: 'handoff' } },
-        { label: '🔓 结束追踪', value: { cmd: 'unlink_topic' } },
-      ]],
-    });
+    const runTakeoverTopic = async () => {
+      const detail = getDesktopSessionDetail(convId);
+      const resolvedId = detail?.id || convId;
+      const rawCwd = String(value?.cwd || '').trim();
+      const summary = String(value?.summary || '').trim();
+      const title = detail?.title || summary || '(电脑端接管对话)';
+      const summarize = Boolean(value?.summarize);
+      const plainTitle = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 60) || '(电脑端接管对话)';
+      let displayCwd = chatState.cwd;
+      const preferredCwd = detail?.workspace || rawCwd;
+      if (preferredCwd) {
+        try {
+          const resolvedDir = expandHomePath(preferredCwd, chatState.cwd);
+          if (fs.statSync(resolvedDir).isDirectory()) displayCwd = resolvedDir;
+        } catch {}
+      }
+      const rootCard = buildCard({
+        title: plainTitle,
+        summary: plainTitle,
+        template: 'green',
+        markdown: [
+          detail?.takeoverMode === 'native' ? '- **接管方式**：✅ **原生直连（独立话题楼）**' : '- **接管方式**：🔄 **只读摘要接管（独立话题楼）**',
+          `- **原会话 ID**：\`${resolvedId.slice(0, 8)}\`（\`${resolvedId}\`）`,
+          `- **工作目录**：\`${displayCwd}\``,
+          '- **自动回流**：后续若继续在电脑端处理此会话，完成通知会自动回到本话题楼，避免重复建楼。',
+          '',
+          '请在本话题楼内直接回复，即可推进此任务。',
+        ].join('\n'),
+        buttonRows: [[
+          { label: '⚙️ 控制面板', type: 'primary', value: { cmd: 'panel' } },
+          { label: '💻 交回电脑', value: { cmd: 'handoff' } },
+          { label: '🔓 结束追踪', value: { cmd: 'unlink_topic' } },
+        ]],
+      });
 
-    let rootMessageId = '';
-    try {
-      rootMessageId = await sendCard(client, { receiveId: topicChatId, receiveIdType: 'chat_id', card: rootCard });
-    } catch (err) {
-      return toastCardResponse('error', `在话题群新开话题失败：${err?.message || err}`);
-    }
-    if (!rootMessageId) return toastCardResponse('error', '在话题群新开话题失败：未返回消息 ID');
-    void patchCard(client, { messageId: rootMessageId, card: stampCardThreadRoot(rootCard, rootMessageId) }).catch(() => {});
+      let rootMessageId = '';
+      try {
+        rootMessageId = await sendCard(client, { receiveId: topicChatId, receiveIdType: 'chat_id', card: rootCard });
+      } catch (err) {
+        return toastCardResponse('error', `在话题群新开话题失败：${err?.message || err}`);
+      }
+      if (!rootMessageId) return toastCardResponse('error', '在话题群新开话题失败：未返回消息 ID');
+      void patchCard(client, { messageId: rootMessageId, card: stampCardThreadRoot(rootCard, rootMessageId) }).catch(() => {});
 
-    const newSessionKey = makeSessionKey(topicChatId, rootMessageId);
-    let newChatState = {};
-    let mode = 'native';
-    updateState((latest) => {
-      const targetChat = getOrCreateChatState(latest, newSessionKey, config);
-      mode = applyDesktopTakeover({ chatState: targetChat, convId, fallbackCwd: rawCwd, fallbackSummary: summary, detail }).mode;
-      latest.lastTopicChatId = topicChatId;
-      newChatState = { ...targetChat };
-    });
-    recordCardThread(rootMessageId, { sessionKey: newSessionKey, threadRootId: rootMessageId, chatId: topicChatId });
+      const newSessionKey = makeSessionKey(topicChatId, rootMessageId);
+      let newChatState = {};
+      let mode = 'native';
+      updateState((latest) => {
+        const targetChat = getOrCreateChatState(latest, newSessionKey, config);
+        mode = applyDesktopTakeover({ chatState: targetChat, convId, fallbackCwd: rawCwd, fallbackSummary: summary, detail }).mode;
+        latest.lastTopicChatId = topicChatId;
+        newChatState = { ...targetChat };
+      });
+      recordCardThread(rootMessageId, { sessionKey: newSessionKey, threadRootId: rootMessageId, chatId: topicChatId });
 
-    let pushedReply = false;
-    if (summarize) {
-      void runner.enqueueOrExecutePrompt({
-        text: SUMMARIZE_PROMPT,
-        displayPreview: `👀 总结电脑端进展：${title.slice(0, 24)}`,
-        chatId: topicChatId, openId, messageId: '', sessionKey: newSessionKey, threadRootId: rootMessageId, replyInThread: true, config,
-      }).catch((err) => console.error('[feishu-remote] takeover_new_topic summarize error:', err));
-    } else {
-      pushedReply = pushDesktopLastReply({ client, targetChatId: topicChatId, openId, threadRootId: rootMessageId, runKey: newSessionKey, recordCardThread }, detail, title);
-    }
+      let pushedReply = false;
+      if (summarize) {
+        void runner.enqueueOrExecutePrompt({
+          text: SUMMARIZE_PROMPT,
+          displayPreview: `👀 总结电脑端进展：${title.slice(0, 24)}`,
+          chatId: topicChatId, openId, messageId: '', sessionKey: newSessionKey, threadRootId: rootMessageId, replyInThread: true, config,
+        }).catch((err) => console.error('[feishu-remote] takeover_new_topic summarize error:', err));
+      } else {
+        pushedReply = pushDesktopLastReply({ client, targetChatId: topicChatId, openId, threadRootId: rootMessageId, runKey: newSessionKey, recordCardThread }, detail, title);
+      }
 
-    return toastCardResponse('success', '🧵 已在话题群新开话题承接，请前往话题群续聊', buildCard({
-      title: '🧵 已在话题群新开独立话题承接',
-      template: 'green',
-      markdown: [
-        `- **话题标题**：${sanitizeForFeishuMarkdown(plainTitle)}`,
-        `- **接管模式**：${mode === 'handoff' ? '🔄 只读摘要接管' : '✅ 原生直连'}`,
-        `- **新楼工作目录**：\`${newChatState.cwd}\``,
-        pushedReply ? '- **模型最新回复**：✅ 已一并推送到新话题楼内' : '',
-        '- **当前窗口**：未受影响，保持原有上下文不变。',
-        '',
-        '请前往话题群的新话题楼内继续对话。',
-      ].filter(Boolean).join('\n'),
-      buttonRows: [[{ label: '⚙️ 控制面板', value: { cmd: 'panel', inplace: true } }]],
-    }));
+      return toastCardResponse('success', '🧵 已在话题群新开话题承接，请前往话题群续聊', buildCard({
+        title: '🧵 已在话题群新开独立话题承接',
+        template: 'green',
+        markdown: [
+          `- **话题标题**：${sanitizeForFeishuMarkdown(plainTitle)}`,
+          `- **接管模式**：${mode === 'handoff' ? '🔄 只读摘要接管' : '✅ 原生直连'}`,
+          `- **新楼工作目录**：\`${newChatState.cwd}\``,
+          pushedReply ? '- **模型最新回复**：✅ 已一并推送到新话题楼内' : '',
+          '- **当前窗口**：未受影响，保持原有上下文不变。',
+          '',
+          '请前往话题群的新话题楼内继续对话。',
+        ].filter(Boolean).join('\n'),
+        buttonRows: [[{ label: '⚙️ 控制面板', value: { cmd: 'panel', inplace: true } }]],
+      }));
+    };
+    return typeof actionCtx.runWithinBudget === 'function' ? actionCtx.runWithinBudget('🧵 正在话题群创建接管楼...', runTakeoverTopic) : runTakeoverTopic();
   }
 
   if (cmd === 'unlink_topic') {
@@ -396,7 +408,7 @@ export async function handleDesktopAction(actionCtx) {
     }
     const detail = getDesktopSessionDetail(convId);
     if (!detail) return toastCardResponse('error', '未找到对应的电脑端对话记录');
-    const chosenQuestion = extractLatestAskQuestion(detail.brainDir)?.[qIdx];
+    const chosenQuestion = extractLatestAskQuestion(detail.transcriptFile || detail.brainDir)?.[qIdx];
     const chosenOption = chosenQuestion?.options?.[optIdx];
     if (!chosenQuestion || !chosenOption) return toastCardResponse('warning', '该电脑端问题选项已过期或不可用，请接管后直接文字回复');
     const wasRunning = Boolean(runKey && activeRuns.has(runKey));

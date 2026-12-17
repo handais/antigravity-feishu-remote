@@ -4,7 +4,7 @@ import {
   buildAgySkillsCard, buildCard, buildControlPanelCard, buildDesktopSessionsCard, buildDirsCard,
   buildEffortCard, buildGitStatusCard, buildNewSessionCard, buildNotifyCard, buildQueueListCard,
   buildRunningTasksCard, buildScopesCard, buildTasksCard, buildUsageCard,
-  getActivePendingCommand, patchCard, recordPanelActionUsage, stampCardThreadRoot,
+  getActivePendingCommand, patchCard, recordPanelActionUsage, resolvePanelActionKey, stampCardThreadRoot,
 } from './feishu-api.mjs';
 import { defaultUsageTracker } from './agy-usage.mjs';
 import { listDesktopSessions } from './desktop-sessions.mjs';
@@ -45,21 +45,28 @@ function cacheNonThreadCard(cardThreadMap, openMessageId, chatId) {
 export async function runWithinCallbackBudget({ client, openMessageId = '', inplace = false, threadRootId = '', sendToTarget, pendingToast = '⏳ 正在处理...', workFn, budgetMs = 1800 }) {
   let timedOut = false, timer = null;
   const workPromise = Promise.resolve().then(() => workFn()), budgetSymbol = Symbol('budget');
+  const effectiveBudget = budgetMs <= 0 ? 0 : Math.max(50, Number(budgetMs) || 1800);
   const outcome = await Promise.race([
     workPromise.then((res) => ({ kind: 'result', res })),
-    new Promise((resolve) => { timer = setTimeout(() => { timedOut = true; resolve({ kind: budgetSymbol }); }, Math.max(50, Number(budgetMs) || 1800)); timer.unref?.(); }),
+    new Promise((resolve) => {
+      timer = setTimeout(() => { timedOut = true; resolve({ kind: budgetSymbol }); }, effectiveBudget);
+      timer.unref?.();
+    }),
   ]);
   if (timer !== null) { clearTimeout(timer); timer = null; }
   if (outcome.kind !== budgetSymbol) return outcome.res;
 
   void workPromise.then(async (res) => {
-    if (!timedOut) return;
+    if (!timedOut || res?.__alreadySent) return;
     if (res?.card?.data) {
       const stamped = threadRootId ? stampCardThreadRoot(res.card.data, threadRootId) : res.card.data;
       if (inplace && openMessageId) { try { await patchCard(client, { messageId: openMessageId, card: stamped }); return; } catch {} }
       await sendToTarget(stamped);
-    } else if (res?.toast?.type === 'error' && (res?.toast?.content || res?.toast?.text)) {
-      await sendToTarget(buildCard({ title: '❌ 操作处理失败', template: 'red', markdown: String(res.toast.content || res.toast.text) }));
+    } else if (res?.toast?.content || res?.toast?.text) {
+      const tType = res?.toast?.type || 'info';
+      const title = tType === 'error' ? '❌ 操作处理失败' : tType === 'warning' ? '⚠️ 操作提示' : '✅ 操作完成';
+      const template = tType === 'error' ? 'red' : tType === 'warning' ? 'orange' : 'green';
+      await sendToTarget(buildCard({ title, template, markdown: String(res.toast.content || res.toast.text) }));
     }
   }).catch(async (err) => {
     console.error('[feishu-remote] Deferred card action failed:', err?.message || err);
@@ -69,6 +76,7 @@ export async function runWithinCallbackBudget({ client, openMessageId = '', inpl
 }
 
 export async function handleCardAction(ctx, rawEvent) {
+  const callbackStartedAt = Date.now();
   const { client, startedAt, bootCodeHash, activeRuns, chatQueues, lastTaskByChat, cardThreadMap, recordCardThread = () => {}, runner, stopWsForRestart } = ctx;
   const payload = rawEvent?.action ? rawEvent : rawEvent?.event || rawEvent;
   const openId = payload?.operator?.open_id || '', chatId = payload?.context?.open_chat_id || payload?.open_chat_id || '', openMessageId = payload?.context?.open_message_id || payload?.open_message_id || '';
@@ -121,14 +129,19 @@ export async function handleCardAction(ctx, rawEvent) {
   const actionCtx = {
     ctx, client, startedAt, bootCodeHash, activeRuns, chatQueues, lastTaskByChat, runner, stopWsForRestart, recordCardThread,
     config, state, chatState, openId, chatId, targetChatId, openMessageId, threadRootId, runKey, value, cmd, arg, inplace, isRunning, anyBusy, sendToTarget,
-    runWithinBudget: (pendingToast, workFn, budgetMs = 1800) => runWithinCallbackBudget({ client, openMessageId, inplace, threadRootId, sendToTarget, pendingToast, workFn, budgetMs }),
+    runWithinBudget: (pendingToast, workFn, budgetMs = 1800) => {
+      const elapsed = Date.now() - callbackStartedAt;
+      const cap = Math.max(150, 1500 - elapsed);
+      const effectiveBudget = budgetMs <= 0 ? 0 : Math.min(Number(budgetMs) || 1800, cap);
+      return runWithinCallbackBudget({ client, openMessageId, inplace, threadRootId, sendToTarget, pendingToast, workFn, budgetMs: effectiveBudget });
+    },
     renderPanel,
   };
 
   for (const handler of ACTION_HANDLERS) {
     const res = await handler(actionCtx);
     if (res !== null && res !== undefined) {
-      if (res?.toast?.type !== 'error') {
+      if (res?.toast?.type !== 'error' && resolvePanelActionKey(cmd, arg)) {
         updateState((latest) => { const prev = JSON.stringify(latest.panelActionUsage || {}); recordPanelActionUsage(latest, cmd, arg); if (JSON.stringify(latest.panelActionUsage || {}) === prev) return false; });
       }
       return threadRootId && res?.card?.data ? { ...res, card: { ...res.card, data: stampCardThreadRoot(res.card.data, threadRootId) } } : res;

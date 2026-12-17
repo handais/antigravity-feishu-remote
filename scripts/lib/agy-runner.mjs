@@ -4,7 +4,7 @@ import path from 'node:path';
 import { detectAgyBin } from './config.mjs';
 
 export const VALID_MODES = ['accept-edits', 'plan', 'auto', 'full', 'default'];
-export const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+export const VALID_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
 const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}$/;
 const SAFE_CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_COMPACT_RE = /^\/compact(?:\s+[^&|<>^%\r\n"'`]+)?$/i;
@@ -33,7 +33,28 @@ export function isSlashCommandPrintPrompt(prompt = '') {
 export const buildAgyStreamInputLine = (prompt) =>
   `${JSON.stringify({ event: 'user', message: { content: String(prompt ?? '') } })}\n`;
 
-export function buildAgyArgs({ prompt = '', useStdin = false, conversationId = '', mode = 'auto', model = '', effort = '', timeoutSeconds = 3600 }) {
+export function normalizeAddDirs(addDirs) {
+  if (!Array.isArray(addDirs)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of addDirs) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+export function serializeSettingsArg(settings) {
+  if (!settings) return '';
+  if (typeof settings === 'string') return settings.trim();
+  if (typeof settings === 'object' && !Array.isArray(settings) && Object.keys(settings).length > 0) return JSON.stringify(settings);
+  return '';
+}
+
+export function buildAgyArgs({ prompt = '', useStdin = false, conversationId = '', mode = 'auto', model = '', effort = '', addDirs = [], settings = null, timeoutSeconds = 3600 }) {
   const args = useStdin ? ['--input-format', 'stream-json', '--output-format', 'stream-json'] : ['-p', prompt, '--output-format', 'stream-json'];
   if (conversationId) {
     if (!isSafeCliConversationId(conversationId)) throw new Error(`Invalid conversationId rejected: ${conversationId}`);
@@ -46,6 +67,9 @@ export function buildAgyArgs({ prompt = '', useStdin = false, conversationId = '
     args.push('--model', model);
   }
   if (effort && VALID_EFFORTS.includes(effort)) args.push('--effort', effort);
+  for (const d of normalizeAddDirs(addDirs)) args.push('--add-dir', d);
+  const settingsArg = serializeSettingsArg(settings);
+  if (settingsArg) args.push('--settings', settingsArg);
   if (typeof timeoutSeconds === 'number' && timeoutSeconds > 0) args.push('--print-timeout', `${Math.floor(timeoutSeconds)}s`);
   return args;
 }
@@ -138,7 +162,7 @@ export function buildChildEnv(config, agyBin, bridgeMeta = {}) {
   for (const [metaKey, envKey] of [['chatId', 'FEISHU_REMOTE_CHAT_ID'], ['openId', 'FEISHU_REMOTE_OPEN_ID'], ['sessionKey', 'FEISHU_REMOTE_SESSION_KEY'], ['threadRootId', 'FEISHU_REMOTE_THREAD_ROOT_ID'], ['mode', 'FEISHU_REMOTE_MODE']]) {
     if (bridgeMeta?.[metaKey]) env[envKey] = String(bridgeMeta[metaKey]);
   }
-  for (const k of [...(isWin ? WIN_KEYS : []), ...SAFE_ENV_KEYS, 'FEISHU_REMOTE_CONFIG_DIR', 'ANTIGRAVITY_API_KEY']) {
+  for (const k of [...(isWin ? WIN_KEYS : []), ...SAFE_ENV_KEYS, 'FEISHU_REMOTE_CONFIG_DIR', 'ANTIGRAVITY_API_KEY', 'GEMINI_API_KEY']) {
     if (process.env[k]) env[k] = process.env[k];
   }
   if (!isWin && process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
@@ -153,6 +177,24 @@ export function buildChildEnv(config, agyBin, bridgeMeta = {}) {
 export function getWindowsSpawnOpts(binPath) {
   if (process.platform !== 'win32') return {};
   return { windowsHide: true, ...(/\.(cmd|bat)$/i.test(String(binPath || '')) ? { shell: true } : {}) };
+}
+
+function quoteWinCmdArg(arg) {
+  const s = String(arg ?? '');
+  if (!s || /[\s"&|<>^()%!]/.test(s)) return `"${s.replace(/"/g, '\\"')}"`;
+  return s;
+}
+
+function prepareSpawnTarget(binPath, args) {
+  const opts = getWindowsSpawnOpts(binPath);
+  if (opts.shell) {
+    return {
+      command: quoteWinCmdArg(binPath),
+      args: args.map(quoteWinCmdArg),
+      opts,
+    };
+  }
+  return { command: binPath, args, opts };
 }
 
 export function killChildTree(child, sig = 'SIGTERM', useDetached = process.platform !== 'win32') {
@@ -203,27 +245,28 @@ export function createStreamTurnAccumulator(initialConvId = '') {
   };
 }
 
-export function spawnAgyStreamProcess({ prompt = '', useStdin = true, cwd, conversationId = '', mode = 'auto', model = '', effort = '', timeoutSeconds = 3600, config, bridgeMeta = {} }) {
+export function spawnAgyStreamProcess({ prompt = '', useStdin = true, cwd, conversationId = '', mode = 'auto', model = '', effort = '', addDirs = [], settings = null, timeoutSeconds = 3600, config, bridgeMeta = {} }) {
   const agyBin = config?.agy?.bin?.trim() || detectAgyBin();
   if (!agyBin) throw new Error('Could not find `agy` binary. Set `agy.bin` in config or check PATH.');
-  const args = buildAgyArgs({ prompt, useStdin, conversationId, mode, model, effort, timeoutSeconds });
+  const args = buildAgyArgs({ prompt, useStdin, conversationId, mode, model, effort, addDirs, settings, timeoutSeconds });
   const useDetached = process.platform !== 'win32';
-  const child = spawn(agyBin, args, {
+  const prepared = prepareSpawnTarget(agyBin, args);
+  const child = spawn(prepared.command, prepared.args, {
     cwd: cwd || config?.agy?.defaultCwd || process.cwd(),
     env: buildChildEnv(config, agyBin, bridgeMeta),
     detached: useDetached,
     stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    ...getWindowsSpawnOpts(agyBin),
+    ...prepared.opts,
   });
   return { child, useDetached, agyBin };
 }
 
-export function runAgyTurn({ prompt, cwd, conversationId = '', mode = 'auto', model = '', effort = '', config, bridgeMeta = {}, onEvent, signal }) {
+export function runAgyTurn({ prompt, cwd, conversationId = '', mode = 'auto', model = '', effort = '', addDirs = [], settings = null, config, bridgeMeta = {}, onEvent, signal }) {
   return new Promise((resolve, reject) => {
     const useStdin = !isSlashCommandPrintPrompt(prompt);
     let spawned;
     try {
-      spawned = spawnAgyStreamProcess({ prompt, useStdin, cwd, conversationId, mode, model, effort, timeoutSeconds: config?.agy?.timeoutSeconds ?? 3600, config, bridgeMeta });
+      spawned = spawnAgyStreamProcess({ prompt, useStdin, cwd, conversationId, mode, model, effort, addDirs, settings, timeoutSeconds: config?.agy?.timeoutSeconds ?? 3600, config, bridgeMeta });
     } catch (err) {
       return reject(err);
     }
@@ -284,14 +327,15 @@ export function execAgyCommand(config, args, { timeoutMs = 15_000, label = `agy 
     const agyBin = config?.agy?.bin?.trim() || detectAgyBin();
     if (!agyBin) return reject(new Error('Could not find `agy` binary.'));
     const effectiveTimeout = Math.max(2000, Number(timeoutMs) || 15_000);
-    const child = spawn(agyBin, args, { env: buildChildEnv(config, agyBin), stdio: ['ignore', 'pipe', 'pipe'], ...getWindowsSpawnOpts(agyBin) });
+    const prepared = prepareSpawnTarget(agyBin, args);
+    const child = spawn(prepared.command, prepared.args, { env: buildChildEnv(config, agyBin), stdio: ['ignore', 'pipe', 'pipe'], ...prepared.opts });
     let stdout = '';
     let stderr = '';
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      killChildTree(child, 'SIGKILL', false);
       reject(new Error(`${label} timed out after ${Math.round(effectiveTimeout / 1000)}s`));
     }, effectiveTimeout);
     timer.unref?.();

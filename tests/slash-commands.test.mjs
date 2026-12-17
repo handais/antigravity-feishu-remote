@@ -449,5 +449,76 @@ describe('slash-commands coverage', () => {
       config: cfg,
     });
     assert.ok(JSON.stringify(modCalls.repliedCards.at(-1).card).includes('无效模型名称'));
+
+    // /add-dir & /effort none
+    const extraDir = path.join(env.workDir, 'sub-alpha');
+    const addRes = await handleSlashCommand(modCtx, {
+      text: `/add-dir ${extraDir}`,
+      chatId: 'oc_slash',
+      openId: 'ou_test_owner',
+      messageId: 'om_adddir_1',
+      config: cfg,
+    });
+    assert.equal(addRes, true);
+    assert.equal(loadState().chats.oc_slash.addDirs.length, 1);
+
+    await handleSlashCommand(modCtx, {
+      text: '/add-dir list',
+      chatId: 'oc_slash',
+      openId: 'ou_test_owner',
+      messageId: 'om_adddir_list',
+      config: cfg,
+    });
+    assert.ok(JSON.stringify(modCalls.repliedCards.at(-1).card).includes('sub-alpha'));
+
+    await handleSlashCommand(modCtx, {
+      text: '/add-dir rm 1',
+      chatId: 'oc_slash',
+      openId: 'ou_test_owner',
+      messageId: 'om_adddir_rm',
+      config: cfg,
+    });
+    assert.equal(loadState().chats.oc_slash.addDirs.length, 0);
+
+    const releasedSessions = [];
+    const effCtx = createBridgeContext({
+      client: modClient,
+      runner: {
+        getQueueForChat: () => [],
+        totalQueuedCount: () => 0,
+        enqueueOrExecutePrompt: async () => {},
+        executePrompt: async () => {},
+        releasePersistentSession: (key) => { releasedSessions.push(key); },
+      },
+    });
+    await handleSlashCommand(effCtx, {
+      text: '/effort none',
+      chatId: 'oc_slash',
+      openId: 'ou_test_owner',
+      messageId: 'om_eff_none',
+      config: cfg,
+    });
+    assert.equal(loadState().chats.oc_slash.effort, 'none');
+    assert.equal(releasedSessions.length, 1);
+
+    await handleSlashCommand(effCtx, {
+      text: '/effort off',
+      chatId: 'oc_slash',
+      openId: 'ou_test_owner',
+      messageId: 'om_eff_off',
+      config: cfg,
+    });
+    assert.equal(loadState().chats.oc_slash.effort, 'none');
+    assert.equal(releasedSessions.length, 2);
+
+    await handleSlashCommand(effCtx, {
+      text: '/effort default',
+      chatId: 'oc_slash',
+      openId: 'ou_test_owner',
+      messageId: 'om_eff_default',
+      config: cfg,
+    });
+    assert.equal(loadState().chats.oc_slash.effort, '');
+    assert.equal(releasedSessions.length, 3);
   });
 });

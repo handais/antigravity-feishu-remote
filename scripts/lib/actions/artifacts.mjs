@@ -73,64 +73,69 @@ export async function handleArtifactAction(actionCtx) {
   const { client, config, chatState, openId, targetChatId, threadRootId, value, cmd, arg, inplace, sendToTarget, renderPanel } = actionCtx;
 
   if (cmd === 'turn_diff') {
-    const artifacts = chatState.lastTurnArtifacts;
-    const cwd = artifacts?.cwd || chatState.cwd;
-    const files = Array.isArray(artifacts?.files) ? artifacts.files : [];
-    const safeFiles = files.filter((f) => !isSensitiveFilePath(f));
-    const sensitiveFiles = files.filter((f) => isSensitiveFilePath(f));
-    const diffInfo = files.length > 0 && safeFiles.length === 0
-      ? { isRepo: false, stat: '', diff: '', truncated: false, untrackedFiles: [], existingFiles: [] }
-      : await collectTurnDiffAsync(cwd, safeFiles);
+    const runTurnDiff = async () => {
+      const artifacts = chatState.lastTurnArtifacts;
+      const cwd = artifacts?.cwd || chatState.cwd;
+      const files = Array.isArray(artifacts?.files) ? artifacts.files : [];
+      const safeFiles = files.filter((f) => !isSensitiveFilePath(f, { baseCwd: cwd }));
+      const sensitiveFiles = files.filter((f) => isSensitiveFilePath(f, { baseCwd: cwd }));
+      const diffInfo = files.length > 0 && safeFiles.length === 0
+        ? { isRepo: false, stat: '', diff: '', truncated: false, untrackedFiles: [], existingFiles: [] }
+        : await collectTurnDiffAsync(cwd, safeFiles);
 
-    if (diffInfo.diff) {
-      const filtered = filterSensitiveGitDiff(diffInfo.diff);
-      diffInfo.diff = filtered.diff;
-      for (const sf of filtered.skippedFiles) {
-        if (!sensitiveFiles.includes(sf)) sensitiveFiles.push(sf);
+      if (diffInfo.diff) {
+        const filtered = filterSensitiveGitDiff(diffInfo.diff, { cwd });
+        diffInfo.diff = filtered.diff;
+        for (const sf of filtered.skippedFiles) {
+          if (!sensitiveFiles.includes(sf)) sensitiveFiles.push(sf);
+        }
       }
-    }
-    if (Array.isArray(diffInfo.untrackedFiles)) {
-      for (const uf of diffInfo.untrackedFiles) {
-        if (isSensitiveFilePath(uf) && !sensitiveFiles.includes(uf)) sensitiveFiles.push(uf);
+      if (Array.isArray(diffInfo.untrackedFiles)) {
+        for (const uf of diffInfo.untrackedFiles) {
+          if (isSensitiveFilePath(uf, { baseCwd: cwd }) && !sensitiveFiles.includes(uf)) sensitiveFiles.push(uf);
+        }
+        diffInfo.untrackedFiles = diffInfo.untrackedFiles.filter((f) => !isSensitiveFilePath(f, { baseCwd: cwd }));
       }
-      diffInfo.untrackedFiles = diffInfo.untrackedFiles.filter((f) => !isSensitiveFilePath(f));
-    }
 
-    const escapeFence = (s) => String(s || '').replace(/```/g, '\\`\\`\\`');
-    const lines = [`- **工作目录**：\`${cwd}\``];
-    if (files.length > 0) lines.push(`- **本轮触及文件（${files.length}）**：${files.map((f) => `\`${path.basename(f)}\``).join('、')}`);
-    if (sensitiveFiles.length > 0) {
-      lines.push(`> 🔒 出于隐私保护，已自动跳过 ${sensitiveFiles.length} 个敏感文件的明文 Diff：${sensitiveFiles.map((f) => `\`${path.basename(f)}\``).join('、')}`);
-    }
-    if (diffInfo.isRepo) {
-      if (diffInfo.stat) lines.push('', '**变更统计：**', '```text', escapeFence(diffInfo.stat), '```');
-      if (diffInfo.diff) lines.push('', '**Git Diff：**', '```diff', escapeFence(diffInfo.diff), '```');
-      else if (diffInfo.untrackedFiles.length > 0) lines.push('', '**新增未跟踪文件：**', ...diffInfo.untrackedFiles.map((f) => `- \`${f}\``));
-      else lines.push('', '_当前无未提交的 Git diff（可能已提交或仅新建了未跟踪文件）。_');
-    } else if (diffInfo.existingFiles.length > 0) {
-      lines.push('', '**本地文件状态（非 Git 仓库）：**', ...diffInfo.existingFiles.map((f) => `- \`${f.path}\`（${(f.sizeBytes / 1024).toFixed(1)} KB）`));
-    } else if (sensitiveFiles.length === 0) {
-      lines.push('', '_暂未记录本轮文件改动。_');
-    }
+      const escapeFence = (s) => String(s || '').replace(/```/g, '\\`\\`\\`');
+      const lines = [`- **工作目录**：\`${cwd}\``];
+      if (files.length > 0) lines.push(`- **本轮触及文件（${files.length}）**：${files.map((f) => `\`${path.basename(f)}\``).join('、')}`);
+      if (sensitiveFiles.length > 0) {
+        lines.push(`> 🔒 出于隐私保护，已自动跳过 ${sensitiveFiles.length} 个敏感文件的明文 Diff：${sensitiveFiles.map((f) => `\`${path.basename(f)}\``).join('、')}`);
+      }
+      if (diffInfo.isRepo) {
+        if (diffInfo.stat) lines.push('', '**变更统计：**', '```text', escapeFence(diffInfo.stat), '```');
+        if (diffInfo.diff) lines.push('', '**Git Diff：**', '```diff', escapeFence(diffInfo.diff), '```');
+        else if (diffInfo.untrackedFiles.length > 0) lines.push('', '**新增未跟踪文件：**', ...diffInfo.untrackedFiles.map((f) => `- \`${f}\``));
+        else lines.push('', '_当前无未提交的 Git diff（可能已提交或仅新建了未跟踪文件）。_');
+      } else if (diffInfo.existingFiles.length > 0) {
+        lines.push('', '**本地文件状态（非 Git 仓库）：**', ...diffInfo.existingFiles.map((f) => `- \`${f.path}\`（${(f.sizeBytes / 1024).toFixed(1)} KB）`));
+      } else if (sensitiveFiles.length === 0) {
+        lines.push('', '_暂未记录本轮文件改动。_');
+      }
 
-    const buttons = [];
-    if (files.length === 1) buttons.push({ label: `📥 发到聊天：${path.basename(files[0]).slice(0, 12)}`, type: 'primary', value: { cmd: 'turn_send_file', arg: '0' } });
-    else if (files.length > 1) buttons.push({ label: `📄 查看改动文件(${files.length})`, type: 'primary', value: { cmd: 'turn_files', inplace: true } });
-    buttons.push({ label: '💻 交回电脑', value: { cmd: 'handoff', inplace: true } }, { label: '⚙️ 控制面板', value: { cmd: 'panel', inplace: true } });
+      const buttons = [];
+      if (files.length === 1) buttons.push({ label: `📥 发到聊天：${path.basename(files[0]).slice(0, 12)}`, type: 'primary', value: { cmd: 'turn_send_file', arg: '0' } });
+      else if (files.length > 1) buttons.push({ label: `📄 查看改动文件(${files.length})`, type: 'primary', value: { cmd: 'turn_files', inplace: true } });
+      buttons.push({ label: '💻 交回电脑', value: { cmd: 'handoff', inplace: true } }, { label: '⚙️ 控制面板', value: { cmd: 'panel', inplace: true } });
 
-    return respondCardOrSend({
-      inplace,
-      sendToTarget,
-      inplaceToast: '本轮文件改动',
-      sendToast: '已发送本轮改动详情',
-      errLabel: 'send turn_diff card',
-      card: buildCard({
-        title: '🔍 本轮文件改动详情',
-        template: diffInfo.diff || diffInfo.untrackedFiles.length > 0 ? 'wathet' : 'blue',
-        markdown: lines.join('\n'),
-        buttonRows: [buttons],
-      }),
-    });
+      return respondCardOrSend({
+        inplace,
+        sendToTarget,
+        inplaceToast: '本轮文件改动',
+        sendToast: '已发送本轮改动详情',
+        errLabel: 'send turn_diff card',
+        card: buildCard({
+          title: '🔍 本轮文件改动详情',
+          template: diffInfo.diff || diffInfo.untrackedFiles.length > 0 ? 'wathet' : 'blue',
+          markdown: lines.join('\n'),
+          buttonRows: [buttons],
+        }),
+      });
+    };
+    return typeof actionCtx.runWithinBudget === 'function'
+      ? actionCtx.runWithinBudget('🔍 正在汇总本轮改动详情...', runTurnDiff)
+      : runTurnDiff();
   }
 
   if (cmd === 'turn_files') {

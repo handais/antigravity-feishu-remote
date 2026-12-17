@@ -15,7 +15,7 @@
 
 # Antigravity Feishu Remote — Feishu / Lark Remote Control & MCP Plugin for Google Antigravity
 
-Control your local **Google Antigravity (`agy`)** CLI and Desktop IDE directly from **Feishu** or **Lark** (mobile or desktop) over a **WebSocket long connection**—no public IP, reverse proxy, FRP tunnel, or webhook server required. Designed for remote AI coding and agent orchestration on the go, it bundles **CardKit 2.0** typewriter streaming, Topic Group parallel threads, `/guard` high-risk command approval, **bidirectional Desktop ⇄ Mobile session handoff** (`/desktop`, `/handoff`, `feishu_read_mobile_session`), **safe in-chat self-updates & mobile self-iteration** (`/update`, `/reload`, snapshot `/rollback`), an official **Feishu MCP Server** (`feishu-remote-tools`), and a `Stop` completion notification hook.
+Control your local **Google Antigravity (`agy`)** CLI and Desktop IDE directly from **Feishu** or **Lark** (mobile or desktop) over a **WebSocket long connection**—no public IP, reverse proxy, FRP tunnel, or webhook server required. Designed for remote AI coding and agent orchestration on the go, it bundles **CardKit 2.0** typewriter streaming, Topic Group parallel threads, `/guard` high-risk command approval, **bidirectional Desktop ⇄ Mobile session handoff** (`/desktop`, `/handoff`, `feishu_read_mobile_session`), **safe in-chat self-updates & mobile self-iteration** (`/update`, `/reload`, snapshot `/rollback`), an official **Feishu MCP Server** (`tools`), and a `Stop` completion notification hook.
 
 ---
 
@@ -192,17 +192,17 @@ node ~/.gemini/config/plugins/feishu-remote/scripts/smoke-test.mjs
 
 ## Feishu Chat Commands
 
-- **Control & Navigation**: `/panel` (interactive control panel), `/dirs [-a]` (browse/pin directories, toggle hidden dot-directories), `/cd <path|keyword>`, `/pin`, `/` or `/skills` (built-in `agy` commands, command boards & local skills), `/status`, `/help`
+- **Control & Navigation**: `/panel` (interactive control panel), `/dirs [-a]` (browse/pin directories, toggle hidden dot-directories), `/cd <path|keyword>`, `/add-dir [path|rm <path>|clear]` (attach extra `--add-dir` workspace directories), `/pin`, `/` or `/skills` (built-in `agy` commands, command boards & local skills), `/status`, `/help`
 - **Command Dashboards**: `/goal`, `/swarm` / `/teamwork`, `/schedule`, `/plan` / `/grill-me` (open dedicated launch, live team/step telemetry, cron preset, and plan-approval dashboards when invoked without arguments)
-- **Execution Controls**: `/mode [accept-edits|plan|auto|full|default|full 30m]`, `/model [id|default]`, `/usage [refresh]` (`/quota` — check 5h/weekly account quota & reset countdown with low-quota footer alerts), `/effort [low|medium|high|xhigh|max|default]`, `/timeout [minutes|0]`, `/guard [on|off]`, `/queue`, `/stop`
+- **Execution Controls**: `/mode [accept-edits|plan|auto|full|default|full 30m]`, `/model [id|default]`, `/usage [refresh]` (`/quota` — check 5h/weekly account quota & reset countdown with low-quota footer alerts), `/effort [none|low|medium|high|xhigh|max|default]`, `/timeout [minutes|0]`, `/guard [on|off]`, `/queue`, `/stop`
 - **Sessions & Handoff**: `/new`, `/sessions [all|here]`, `/use <index|id>`, `/desktop [keyword]` (`/pc` — preview & take over local CLI/Desktop sessions), `/topic [set|clear]`, `/unlink`, `/handoff [cli|desktop]` (`/back`)
-- **Files, Docs & Ops**: `/send <path> [--file]` (sensitive paths blocked), `/doc ...`, `/tasks` (`/todo`), `/git`, `/scopes`, `/notify [on|away [min]|off]`, `/update`, `/ops`, `/check`, `/reload`, `/snapshot`, `/rollback`
+- **Files, Docs & Ops**: `/send <path> [--file]` (sensitive paths blocked), `/doc ...`, `/tasks` (`/todo`), `/git`, `/scopes`, `/notify [on|away [min]|off]`, `/update`, `/ops` (includes snapshot/rollback and 1-tap `🧹 磁盘瘦身` conversation storage compaction), `/check`, `/reload`, `/snapshot`, `/rollback`
 
 ---
 
 ## Bundled Plugin Components
 
-- **MCP Server (`mcp_config.json` -> `feishu-remote-tools`)**:
+- **MCP Server (`mcp_config.json` -> `tools`)**:
   - `feishu_send_message` — send text to Feishu/Lark
   - `feishu_send_card` — send interactive markdown cards
   - `feishu_send_file` — upload and send local images/files

@@ -128,6 +128,65 @@ export function withFileLock(lockPath, fn, { timeoutMs = 2000, staleMs = 5000 } 
   }
 }
 
+export async function withFileLockAsync(lockPath, fn, { timeoutMs = 5000, staleMs = 15000, pollMs = 25 } = {}) {
+  ensureDir0700(path.dirname(lockPath), 0o700);
+  const deadline = Date.now() + Math.max(50, Number(timeoutMs) || 5000);
+  const staleLimit = Math.max(500, Number(staleMs) || 15000);
+  const stepMs = Math.max(10, Math.min(200, Number(pollMs) || 25));
+  const token = crypto.randomBytes(8).toString('hex');
+  let acquired = false;
+  let fd = null;
+
+  while (true) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`, 'utf8');
+      fs.closeSync(fd);
+      fd = null;
+      acquired = true;
+      break;
+    } catch (err) {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        fd = null;
+      }
+      if (err?.code === 'ENOENT') {
+        ensuredPrivateDirs.clear();
+        ensureDir0700(path.dirname(lockPath), 0o700);
+        continue;
+      }
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleLimit) {
+          const stalePath = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+          try {
+            fs.renameSync(lockPath, stalePath);
+            try { fs.rmSync(stalePath, { force: true }); } catch { /* ignore */ }
+          } catch { /* another contender reclaimed it */ }
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out acquiring file lock: ${lockPath}`);
+      await new Promise((r) => setTimeout(r, stepMs));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      acquired = false;
+      try {
+        const current = fs.readFileSync(lockPath, 'utf8');
+        if (current.includes(token)) fs.rmSync(lockPath, { force: true });
+      } catch { /* ignore */ }
+    }
+  }
+}
+
 export function writePrivateJsonAtomic(filePath, data) {
   writePrivateFileAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }

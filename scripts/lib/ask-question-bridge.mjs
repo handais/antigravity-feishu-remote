@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureConfigDir, getApprovalsDir } from './config.mjs';
-import { readJsonSafe, withFileLock, writePrivateJsonAtomic } from './io-utils.mjs';
+import { readJsonSafe, withFileLock, writeExclusiveJson, writePrivateJsonAtomic } from './io-utils.mjs';
 import { buildCard, buildSectionedCard, chunkButtons, sanitizeForFeishuMarkdown } from './feishu-cards.mjs';
 
 const ASK_ID_RE = /^ask-[a-z0-9]{4,24}-[a-f0-9]{6,12}$/i;
@@ -107,18 +107,11 @@ export function tryWriteAskDecisionExclusive(id, { status, answers = [], decided
   const normalizedStatus = String(status || '').trim().toLowerCase();
   if (!VALID_DECISION_STATUS.has(normalizedStatus)) throw new Error(`Invalid ask decision status: ${status}`);
   ensureConfigDir();
-  const { resPath } = getAskPaths(id), dir = path.dirname(resPath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(dir, 0o700); } catch {}
+  const { resPath } = getAskPaths(id);
   const record = { id: assertValidAskId(id), status: normalizedStatus, answers: Array.isArray(answers) ? answers : [], decidedBy: String(decidedBy || ''), decidedAt: Date.now() };
-  try {
-    fs.writeFileSync(resPath, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    try { fs.chmodSync(resPath, 0o600); } catch {}
-    return { written: true, record, existing: null };
-  } catch (err) {
-    if (err?.code === 'EEXIST') return { written: false, record: null, existing: readAskDecision(id) };
-    throw err;
-  }
+  const res = writeExclusiveJson(resPath, record);
+  if (res?.written) return { written: true, record, existing: null };
+  return { written: false, record: null, existing: readAskDecision(id) };
 }
 
 export function readAskDecision(id) {

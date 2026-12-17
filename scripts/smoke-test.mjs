@@ -191,7 +191,7 @@ async function testMcpStdio(extraEnv = {}) {
       capabilities: {},
       clientInfo: { name: 'smoke-test', version: '1.0.0' },
     });
-    assert.equal(initRes.result.serverInfo.name, 'feishu-remote-tools');
+    assert.equal(initRes.result.serverInfo.name, 'tools');
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
@@ -1388,7 +1388,7 @@ try {
   assert.ok(fs.existsSync(path.join(pluginRoot, manifest.logo)), 'plugin.json logo target must exist');
 
   const mcpCfg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'mcp_config.json'), 'utf8'));
-  assert.ok(mcpCfg.mcpServers?.['feishu-remote-tools']);
+  assert.ok(mcpCfg.mcpServers?.tools);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'scripts', 'mcp-server.mjs')));
 
   const hooksCfg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks.json'), 'utf8'));

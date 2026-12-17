@@ -32,14 +32,19 @@ async function run() {
     }
   }
 
+  const WRITE_TOOL_NAMES = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'create_file', 'apply_patch']);
   const rawCommandLine = String(payload?.toolCall?.args?.CommandLine ?? payload?.toolCall?.args?.command ?? '').trim();
   const toolName = String(payload?.toolCall?.name || payload?.toolName || '').trim().toLowerCase();
-  const targetWritePath = String(payload?.toolCall?.args?.Path ?? payload?.toolCall?.args?.TargetFile ?? payload?.toolCall?.args?.file_path ?? '').trim();
-  const isWriteTool = !rawCommandLine && Boolean(targetWritePath) && (toolName === 'write_file' || toolName === 'edit_file' || !toolName);
+  const targetWritePath = String(
+    payload?.toolCall?.args?.Path ?? payload?.toolCall?.args?.TargetFile ?? payload?.toolCall?.args?.file_path ??
+    payload?.toolCall?.args?.path ?? payload?.toolCall?.args?.target_file ?? payload?.toolCall?.args?.FilePath ?? ''
+  ).trim();
+  const isWriteTool = !rawCommandLine && Boolean(targetWritePath) && (WRITE_TOOL_NAMES.has(toolName) || !toolName);
   const commandLine = rawCommandLine || (isWriteTool ? `[${toolName || 'write_file'}] ${targetWritePath}` : '');
   if (!commandLine) return;
 
-  const risk = rawCommandLine ? classifyCommandRisk(rawCommandLine) : classifyWritePathRisk(targetWritePath);
+  const cwd = String(payload?.cwd || process.cwd());
+  const risk = rawCommandLine ? classifyCommandRisk(rawCommandLine) : classifyWritePathRisk(targetWritePath, { baseCwd: cwd });
   if (!risk.risky) return;
 
   if (String(process.env.FEISHU_REMOTE_MODE || '').trim().toLowerCase() === 'plan') {
@@ -50,7 +55,6 @@ async function run() {
   const config = loadConfig();
   if (!resolveRiskyApprovalEnabled(config)) return;
 
-  const cwd = String(payload?.cwd || process.cwd());
   const state = loadState();
   const openId = resolveOwnerOpenId(config, process.env.FEISHU_REMOTE_OPEN_ID || '');
   const chatId = process.env.FEISHU_REMOTE_CHAT_ID || (openId ? state.lastP2pChatByOpenId?.[openId] : '') || '';

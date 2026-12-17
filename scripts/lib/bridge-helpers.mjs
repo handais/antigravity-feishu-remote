@@ -44,12 +44,13 @@ export function getOrCreateChatState(state, chatId, config) {
       conversationId: '', cwd: parent?.cwd || config.agy.defaultCwd || os.homedir(), mode: baseMode,
       model: parent?.model !== undefined ? parent.model : (config.agy.defaultModel || ''),
       effort: parent?.effort !== undefined ? parent.effort : (config.agy.defaultEffort || ''),
-      recentConversations: [], pendingHandoff: null, pendingCommand: null, originDesktopSession: null,
+      recentConversations: [], addDirs: Array.isArray(parent?.addDirs) ? [...parent.addDirs] : [],
+      pendingHandoff: null, pendingCommand: null, originDesktopSession: null,
       lastTurnArtifacts: null, topicClosed: false, fullExpiresAt: 0, fullRevertMode: baseMode, lastActiveAt: Date.now(),
     };
   } else {
     const c = state.chats[chatId];
-    for (const [k, def] of [['fullExpiresAt', 0], ['effort', ''], ['pendingHandoff', null], ['pendingCommand', null], ['originDesktopSession', null], ['lastTurnArtifacts', null], ['topicClosed', false]]) {
+    for (const [k, def] of [['fullExpiresAt', 0], ['effort', ''], ['addDirs', []], ['pendingHandoff', null], ['pendingCommand', null], ['originDesktopSession', null], ['lastTurnArtifacts', null], ['topicClosed', false]]) {
       if (c[k] === undefined) c[k] = def;
     }
     if (!c.fullRevertMode) c.fullRevertMode = config.agy.defaultMode || 'auto';
@@ -229,7 +230,7 @@ export function formatHelpMarkdown() {
     '- `/ops`（或 `/backups`）：打开运维与自迭代面板（安全重启 / 代码体检 / 快照回滚）',
     '- `/update`：检查插件 GitHub 更新并支持一键安全升级',
     '- `/reload` / `/check` / `/snapshot` / `/rollback [ID]`：代码检查、快照、安全重启与回滚',
-    '- `/dirs` / `/cd <路径或关键词>` / `/pin`：浏览、模糊匹配或收藏工作目录',
+    '- `/dirs` / `/cd <路径或关键词>` / `/pin` / `/add-dir <路径>`：浏览、收藏工作目录或附加参考目录',
     '- `/` 或 `/skills`（悬浮菜单 `menu_commands`）：查看 `agy` 内置命令与本机已安装 Skills 清单（支持点选一键预选命令前缀、一键 `/compact`、`/agy <原始命令>` 强制透传）',
     '- `/status` / `/ps`（别名 `/running`）/ `/new` / `/sessions` / `/use <序号|ID>` / `/help`',
     '- `/desktop [关键词]`（别名 `/pc`）：扫描或全文搜索电脑端历史对话并预览接管',
@@ -342,7 +343,9 @@ export const toastCardResponse = (type, content, card = null) => ({ toast: { typ
 export function respondCardOrSend({ inplace, sendToTarget, card, toastType = 'info', inplaceToast = '', sendToast = inplaceToast, errLabel = 'send card' }) {
   if (inplace) return toastCardResponse(toastType, inplaceToast, card);
   void sendToTarget(card).catch((err) => console.error(`[feishu-remote] ${errLabel} error:`, err?.message || err));
-  return toastCardResponse(toastType, sendToast);
+  const resp = toastCardResponse(toastType, sendToast);
+  Object.defineProperty(resp, '__alreadySent', { value: true, enumerable: false });
+  return resp;
 }
 
 let opsMutex = Promise.resolve();
@@ -362,7 +365,11 @@ export function togglePinFavoriteDir(updateConfigFn, config, currentCwd, canonic
 }
 
 export function resetChatToNewSession(targetChat) {
-  Object.assign(targetChat, { conversationId: '', persistentSession: false, pendingHandoff: null, pendingCommand: null, originDesktopSession: null, lastTurnArtifacts: null, topicClosed: false });
+  Object.assign(targetChat, {
+    conversationId: '', persistentSession: false, pendingHandoff: null, pendingCommand: null,
+    originDesktopSession: null, lastTurnArtifacts: null, topicClosed: false,
+    sessionGeneration: (Number(targetChat?.sessionGeneration) || 0) + 1,
+  });
 }
 
 export function sendCardToTarget(client, { chatId, openId, card, replyToMessageId = '', replyInThread = false }) {

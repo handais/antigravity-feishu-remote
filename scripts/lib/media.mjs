@@ -324,10 +324,10 @@ export async function fetchQuotedMessageContext(client, { parentId, chatKey = 'd
   if (!parentId || !client?.im?.v1?.message?.get) return null;
   let res;
   try { res = await client.im.v1.message.get({ path: { message_id: parentId } }); }
-  catch (err) { console.error(`[feishu-remote] fetchQuotedMessageContext(${parentId}) error:`, err?.message || err); return null; }
+  catch (err) { console.error(`[feishu-remote] fetchQuotedMessageContext(${parentId}) error:`, err?.message || err); return { fetchError: err?.message || String(err) }; }
   if (res && typeof res.code === 'number' && res.code !== 0) {
     console.error(`[feishu-remote] fetchQuotedMessageContext(${parentId}) code=${res.code}: ${res.msg || ''}`);
-    return null;
+    return { fetchError: res.msg || `code=${res.code}` };
   }
   const item = res?.data?.items?.[0];
   if (!item || item.deleted) return null;

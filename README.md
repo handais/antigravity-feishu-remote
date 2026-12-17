@@ -230,7 +230,7 @@ https://github.com/handais/antigravity-feishu-remote
 
 ## 一、全部功能与指令速查
 
-插件涵盖 **飞书 WebSocket 守护进程**、**25+ 飞书斜杠指令与交互卡片**、**`feishu-remote-tools` MCP 工具集** 以及 **`Stop` / `PreToolUse` 双生命周期 Hook**。
+插件涵盖 **飞书 WebSocket 守护进程**、**25+ 飞书斜杠指令与交互卡片**、**`tools` MCP 工具集** 以及 **`Stop` / `PreToolUse` 双生命周期 Hook**。
 
 <details>
 <summary><b>📖 展开查看完整功能清单、飞书指令集、MCP 工具与 Hook 说明</b></summary>
@@ -254,7 +254,7 @@ https://github.com/handais/antigravity-feishu-remote
    - `/queue`：查看和管理当前对话的排队任务列表（支持单条取消或清空）
    - `/doc`：读取或生成飞书云文档（`/doc <链接|ID>`、`/doc create 标题 | Markdown`、`/doc write 链接 | Markdown`）
    - `/tasks`（或 `/todo`）：查看、新建（`/tasks add 标题 | 说明`）、勾选完成或一键交给 Antigravity 执行飞书任务中心待办（需先配置 OAuth 回调并运行一次 `cli.mjs auth`）
-   - `/ops`（或 `/backups`）：打开**运维与自迭代面板**（查看运行版本 vs 磁盘版本、触发代码体检、保存快照、安全重启、二次确认回滚历史快照）
+   - `/ops`（或 `/backups`）：打开**运维与自迭代面板**（查看运行版本 vs 磁盘版本、触发代码体检、保存快照、安全重启、二次确认回滚历史快照，以及一键 `🧹 磁盘瘦身` 预览并清理 `agy` 历史对话缓存）
    - `/update`：检查 GitHub Release 与远端提交更新，支持一键安全升级（自动备份快照、同步依赖、预检重启，失败自动回滚）
    - `/reload`：执行语法 + ESM 导入双阶段预检，通过后安全重启守护进程并推送上线确认卡片
    - `/check`：仅执行插件脚本代码体检（`node --check` + 导入导出检查），不重启
@@ -269,18 +269,19 @@ https://github.com/handais/antigravity-feishu-remote
    - `/handoff [cli|desktop]`（别名 `/back`）：生成手机端回流电脑端的终端 `agy --conversation` 恢复命令与桌面交接提示词（自动写入系统剪贴板与交接快照，并支持桌面端通过 `feishu_read_mobile_session` 无感同步手机进度、自动检测原桌面端分叉）
    - `/guard [on|off]`（别名 `/approval`）：开关 `PreToolUse` 高危命令飞书审批拦截（默认开启，对 `rm -rf`、`git push --force`、`git reset --hard`、`sudo` 等高危命令弹窗确认，超时 Fail-Closed 拒绝）
    - `/cd <路径或关键词>`（或 `/cwd`）：切换执行目录；支持模糊关键词匹配常用目录并弹出候选按钮
+   - `/add-dir [路径|rm <路径>|clear]`：为当前会话附加或移除额外工作区目录（`--add-dir`，单会话最多 8 个）
    - `/send <文件路径>`（或 `/sendfile <路径>`）：把本机图片或文件直接发回飞书（加 `--file` 强制按文件发送）
    - `/pin`：收藏 / 取消收藏当前目录到控制面板快捷目录
    - `/mode [accept-edits|plan|auto|full|default|full 30m]`：查看或切换执行权限模式（支持 `/mode full 30m` 临时全权限并在到期后自动切回安全模式）
    - `/timeout [分钟|0]`：查看或设置单轮任务超时时间（默认 60 分钟；`/timeout 0` 不限时，CardKit 超过 10 分钟流式窗口会自动无缝切为全卡刷新）
-   - `/effort [low|medium|high|xhigh|max|default]`：查看或切换推理强度（控制面板也可直接点 `🎛️ 强度`）
+   - `/effort [none|low|medium|high|xhigh|max|default]`：查看或切换推理强度（控制面板也可直接点 `🎛️ 强度`）
    - `/notify [on|away [分钟]|off]`（别名 `/mute` / `/unmute`）：切换桌面端完成提醒（始终 / 仅离开电脑时通过键鼠空闲检测提醒 / 关闭）
    - `/model [模型名|default]` / `/models`：查看可用模型或切换模型（支持点击按钮切换）
    - `/usage [refresh]`（别名 `/quota`）：查询 5 小时与每周账户剩余额度及刷新倒计时（5 分钟异步缓存，仅当前模型分组余量 ≤ 20% 时在任务页脚自动预警）
    - `/stop`（或 `/cancel`）：立即中止当前正在执行的任务
    - **多模态收发**：手机直接发送图片/截图、文件（PDF/代码/文档）、语音或图文混排，自动下载至 `~/.config/antigravity-feishu/inbox/`（7 天自动清理）并由 Antigravity 原生读取分析。
    - **基础存储与性能治理**：`mcp-server.mjs` 按需懒加载飞书 SDK；守护进程默认 `warn` 级静音并带本地时间戳，启动及每 24 小时自动原地截断超 5 MB 的日志文件，并限制 `inbox/` 附件 7 天过期与 200 MB 总上限。
-3. **MCP 主动推送与文档/任务工具（`feishu-remote-tools`）**：
+3. **MCP 主动推送与文档/任务工具（`tools`）**：
    - `feishu_send_message` / `feishu_send_card` / `feishu_send_file`：让桌面端 Antigravity 主动向你手机发汇报或回传本地图片/文件。
    - `feishu_read_doc` / `feishu_write_doc`：读取飞书云文档/Wiki（含正文及划词/全文批注），或将 Markdown 分析报告直接新建/追加写入飞书云文档。
    - `feishu_list_tasks` / `feishu_create_task` / `feishu_complete_task`：查询个人/清单待办、创建或完成飞书 Task v2 任务（需先在飞书后台配置 `http://127.0.0.1:18923/callback` 并运行一次 `cli.mjs auth`）。

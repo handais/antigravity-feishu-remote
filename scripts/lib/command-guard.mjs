@@ -63,24 +63,25 @@ const RISKY_COMMAND_RULES = [
     rule: 'shell-wrapper-or-eval',
     level: 'critical',
     summary: '通过子 Shell / eval / xargs / 解释器内联执行高危操作',
-    pattern: /(?:(?:(?:ba|z|da)?sh)\s+-[a-zA-Z]*c\s+[^\n]*(?:\brm\s+-[^\s]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|\bgit\s+push\b[^\n]*--force)|\b(?:eval|xargs)\b[^\n]*(?:\brm\s+-[^\s]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=)|\bfind\b[^\n]*-exec\b[^\n]*\brm\s+-[^\s]*r|\bpython\d*\s+-c\b[^\n]*(?:rmtree|unlink|os\.remove|os\.system|popen)|\bnode\s+-e\b[^\n]*(?:rmSync|unlinkSync|execSync))/i,
+    pattern: /(?:(?:(?:ba|z|da)?sh)\s+-[a-zA-Z]*c\s+[\s\S]*(?:\brm\s+-[^\s]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|\bgit\s+push\b[^\n]*--force)|\b(?:eval|xargs)\b[\s\S]*(?:\brm\s+-[^\s]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=)|\bfind\b[^\n]*-exec\b[^\n]*\brm\s+-[^\s]*r|\bpython\d*\s+-c\b[\s\S]*(?:rmtree|unlink|os\.remove|os\.system|popen)|\bnode\s+(?:-e|--eval)\b[\s\S]*(?:rmSync|unlinkSync|execSync|spawnSync|\bfs\.(?:promises\.)?rm\b|\bexec\s*\())/i,
   },
   {
     rule: 'sensitive-overwrite',
     level: 'critical',
     summary: '重定向或改写系统目录、SSH 密钥、云凭证或插件配置目录',
-    pattern: /(?:(?:>{1,2}\s*|\b(?:tee(?:\s+-[a-zA-Z]+)*|cp|mv|install|ln(?:\s+-[a-zA-Z]+)*)\b[^\n]*\s)(?:["'])?(?:\/etc\/|\/System\/|\/dev\/(?!null\b)|(?:~|\$HOME|\$\{HOME\}|(?:\/Users|\/home)\/[^/\s"']+)\/(?:\.ssh\/|\.aws\/|\.gnupg\/|\.config\/antigravity-feishu\/|\.npmrc\b|\.netrc\b|\.kube\/config\b)))/i,
+    pattern: /(?:(?:>{1,2}\s*|\b(?:tee(?:\s+-[a-zA-Z]+)*|cp|mv|install|ln(?:\s+-[a-zA-Z]+)*|rm(?:\s+-[a-zA-Z]+)*|unlink|truncate(?:\s+-[a-zA-Z]+\s+\S+)*|sed\s+-i(?:\s+\S+)*)\b[^\n]*\s)(?:["'])?(?:\/etc\/|\/System\/|\/dev\/(?!null\b)|(?:~|\$HOME|\$\{HOME\}|(?:\/Users|\/home)\/[^/\s"']+)\/(?:\.ssh\/|\.aws\/|\.gnupg\/|\.gemini\/|\.config\/(?:antigravity-feishu|gcloud)\/|\.npmrc\b|\.netrc\b|\.kube\/config\b|\.git-credentials\b|\.docker\/config\.json\b)))/i,
   },
 ];
 
-export function classifyWritePathRisk(filePath) {
+export function classifyWritePathRisk(filePath, { baseCwd = '' } = {}) {
   const raw = String(filePath || '').trim();
   if (!raw) return { risky: false, level: 'safe', rule: '', summary: '' };
-  const normalized = path.normalize(expandHomePath(raw)).replace(/\\/g, '/').toLowerCase();
+  const expanded = expandHomePath(raw, baseCwd);
+  const normalized = path.normalize(expanded).replace(/\\/g, '/').toLowerCase();
   let cfgDirNorm = '';
   try { cfgDirNorm = path.normalize(path.resolve(getConfigDir())).replace(/\\/g, '/').toLowerCase(); } catch {}
   if (
-    isSensitiveFilePath(raw) ||
+    isSensitiveFilePath(raw, { baseCwd }) ||
     (cfgDirNorm && (normalized === cfgDirNorm || normalized.startsWith(`${cfgDirNorm}/`))) ||
     normalized.includes('/.config/antigravity-feishu/') ||
     normalized.includes('/.ssh/') ||
@@ -200,7 +201,7 @@ export function cleanupStaleApprovals(maxAgeMs = 3600_000) {
     if (!fs.existsSync(dir)) return 0;
     const cutoff = Date.now() - Math.max(60_000, Number(maxAgeMs) || 3600_000);
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isFile() || (!entry.name.endsWith('.req.json') && !entry.name.endsWith('.res.json'))) continue;
+      if (!entry.isFile() || (!entry.name.endsWith('.req.json') && !entry.name.endsWith('.res.json') && !(entry.name.startsWith('ask-') && entry.name.endsWith('.lock')))) continue;
       const abs = path.join(dir, entry.name);
       try {
         if (fs.statSync(abs).mtimeMs < cutoff) { fs.rmSync(abs, { force: true }); removed += 1; }

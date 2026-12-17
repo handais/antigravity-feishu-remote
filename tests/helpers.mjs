@@ -375,9 +375,10 @@ export function createFakeAgyBin(dir, scriptBody) {
   return jsPath;
 }
 
-export function createBridgeContext({ client, runner, activeRuns, chatQueues, lastTaskByChat }) {
+export function createBridgeContext({ client, runner, activeRuns, chatQueues, lastTaskByChat, ...extra }) {
   const cardThreadMap = new Map();
   return {
+    ...extra,
     client,
     startedAt: Date.now() - 60_000,
     bootCodeHash: 'abcd1234ef567890',

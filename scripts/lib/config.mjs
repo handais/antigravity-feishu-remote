@@ -295,6 +295,21 @@ export function maskSecret(secret) {
   return str.length <= 6 ? '*'.repeat(str.length) : `${str.slice(0, 3)}***${str.slice(-3)}`;
 }
 
+export function maskProxyUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.username || u.password) {
+      u.username = u.username ? '***' : '';
+      u.password = u.password ? '***' : '';
+    }
+    return u.toString();
+  } catch {
+    return s.replace(/\/\/[^/@\s]+@/g, '//***:***@');
+  }
+}
+
 export function stripProcessProxyEnv(feishuProxy = '') {
   const captured = {};
   for (const key of PROXY_ENV_KEYS) {

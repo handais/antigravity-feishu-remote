@@ -33,42 +33,52 @@ function getSystemIdleSeconds() {
   return null;
 }
 
-function checkDedupHit(getConfigDir, withFileLock, conversationId, fingerprint) {
-  if (!conversationId) return false;
+function claimDedupSlot(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, fingerprint) {
+  if (!conversationId) return { claimed: true, token: '' };
   try {
     const dedupPath = path.join(getConfigDir(), 'stop-notify-dedup.json');
-    if (!fs.existsSync(dedupPath)) return false;
+    const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
     return withFileLock(path.join(getConfigDir(), '.stop-dedup.lock'), () => {
-      const parsed = JSON.parse(fs.readFileSync(dedupPath, 'utf8'));
-      const entry = parsed?.[conversationId];
-      if (!entry) return false;
-      const ts = typeof entry === 'number' ? entry : Number(entry.ts || 0);
-      const prevFp = typeof entry === 'object' && entry ? String(entry.fp || '') : '';
-      if (!ts || Date.now() - ts >= DEDUP_WINDOW_MS) return false;
-      return !fingerprint || !prevFp || prevFp === fingerprint;
-    });
-  } catch {
-    return false;
-  }
-}
-
-function recordDedupSent(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, fingerprint) {
-  if (!conversationId) return;
-  try {
-    const dedupPath = path.join(getConfigDir(), 'stop-notify-dedup.json');
-    withFileLock(path.join(getConfigDir(), '.stop-dedup.lock'), () => {
       let map = {};
       try {
-        const parsed = JSON.parse(fs.readFileSync(dedupPath, 'utf8'));
-        if (parsed && typeof parsed === 'object') map = parsed;
+        if (fs.existsSync(dedupPath)) {
+          const parsed = JSON.parse(fs.readFileSync(dedupPath, 'utf8'));
+          if (parsed && typeof parsed === 'object') map = parsed;
+        }
       } catch {}
       const now = Date.now();
+      const entry = map[conversationId];
+      if (entry) {
+        const ts = typeof entry === 'number' ? entry : Number(entry.ts || 0);
+        const prevFp = typeof entry === 'object' && entry ? String(entry.fp || '') : '';
+        if (ts && now - ts < DEDUP_WINDOW_MS && (!fingerprint || !prevFp || prevFp === fingerprint)) {
+          return { claimed: false, token: '' };
+        }
+      }
       for (const [k, v] of Object.entries(map)) {
         const ts = typeof v === 'number' ? v : Number(v?.ts || 0);
         if (!Number.isFinite(ts) || now - ts > DEDUP_RETENTION_MS) delete map[k];
       }
-      map[conversationId] = { ts: now, fp: fingerprint || '' };
+      map[conversationId] = { ts: now, fp: fingerprint || '', token };
       writePrivateJsonAtomic(dedupPath, map);
+      return { claimed: true, token };
+    });
+  } catch {
+    return { claimed: true, token: '' };
+  }
+}
+
+function releaseDedupSlot(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, token) {
+  if (!conversationId || !token) return;
+  try {
+    const dedupPath = path.join(getConfigDir(), 'stop-notify-dedup.json');
+    if (!fs.existsSync(dedupPath)) return;
+    withFileLock(path.join(getConfigDir(), '.stop-dedup.lock'), () => {
+      const parsed = JSON.parse(fs.readFileSync(dedupPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && parsed[conversationId]?.token === token) {
+        delete parsed[conversationId];
+        writePrivateJsonAtomic(dedupPath, parsed);
+      }
     });
   } catch {}
 }
@@ -98,7 +108,9 @@ try {
   if (notifyMode === 'off') throw new Error('__skip__');
   if (!config.feishu.appId || !config.feishu.appSecret) throw new Error('__skip__');
   const receiveId = config.notifications.defaultReceiveId || config.security.allowedOpenIds?.[0] || '';
-  const receiveIdType = config.notifications.defaultReceiveId ? config.notifications.defaultReceiveIdType || 'open_id' : 'open_id';
+  const receiveIdType = /^oc_/i.test(receiveId)
+    ? 'chat_id'
+    : config.notifications.defaultReceiveId ? config.notifications.defaultReceiveIdType || 'open_id' : 'open_id';
   if (!receiveId) throw new Error('__skip__');
   if (notifyMode === 'away') {
     const idleSec = getSystemIdleSeconds();
@@ -121,7 +133,8 @@ try {
   const transcriptPath = payload.transcriptPath || payload.transcript_path || '';
   const replyMeta = transcriptPath ? extractLatestAssistantReply(transcriptPath, { maxChars: 1440 }) : null;
   const fp = replyMeta?.stepIndex != null ? `${reason}:${replyMeta.stepIndex}` : payload.error ? `ERR:${String(payload.error).slice(0, 40)}` : '';
-  if (checkDedupHit(getConfigDir, withFileLock, conversationId, fp)) throw new Error('__skip__');
+  const dedupClaim = claimDedupSlot(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, fp);
+  if (!dedupClaim.claimed) throw new Error('__skip__');
 
   stripProcessProxyEnv(config.feishu.proxy);
   const client = createFeishuClient(config, { quiet: true });
@@ -187,7 +200,6 @@ try {
     if (captureFile) {
       fs.mkdirSync(path.dirname(captureFile), { recursive: true });
       fs.writeFileSync(captureFile, `${JSON.stringify({ route: 'topic_thread', chatId: boundTopic.chatId, threadRootId: tRoot, matchType: boundTopic.matchType, card: topicCard }, null, 2)}\n`, 'utf8');
-      recordDedupSent(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, fp);
       throw new Error('__skip__');
     }
     try {
@@ -197,7 +209,6 @@ try {
         new Promise((resolve) => { const t = setTimeout(() => resolve(topicTimedOutSym), 6000); t.unref(); }),
       ]);
       if (outcome === topicTimedOutSym) console.error('[feishu-stop-notify] Topic reply timed out waiting after 6s; skipping P2P fallback to avoid duplicate cards');
-      else recordDedupSent(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, fp);
       throw new Error('__skip__');
     } catch (err) {
       if (err?.message === '__skip__') throw err;
@@ -234,13 +245,16 @@ try {
   if (captureFile) {
     fs.mkdirSync(path.dirname(captureFile), { recursive: true });
     fs.writeFileSync(captureFile, `${JSON.stringify({ route: 'p2p', receiveId, receiveIdType, hasTopicGroup, card }, null, 2)}\n`, 'utf8');
-    recordDedupSent(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, fp);
   } else {
-    await Promise.race([
-      sendCard(client, { receiveId, receiveIdType, card }),
-      new Promise((_, reject) => { const t = setTimeout(() => reject(new Error('Feishu notification timeout')), 4000); t.unref(); }),
-    ]);
-    recordDedupSent(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, fp);
+    try {
+      await Promise.race([
+        sendCard(client, { receiveId, receiveIdType, card }),
+        new Promise((_, reject) => { const t = setTimeout(() => reject(new Error('Feishu notification timeout')), 4000); t.unref(); }),
+      ]);
+    } catch (sendErr) {
+      releaseDedupSlot(getConfigDir, withFileLock, writePrivateJsonAtomic, conversationId, dedupClaim.token);
+      throw sendErr;
+    }
   }
 } catch (err) {
   if (err?.message !== '__skip__') {

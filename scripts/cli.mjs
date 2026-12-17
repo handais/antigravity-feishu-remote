@@ -10,6 +10,7 @@ import {
   getPluginRoot,
   loadConfig,
   loadState,
+  maskProxyUrl,
   maskSecret,
   resolveOwnerOpenId,
   stripProcessProxyEnv,
@@ -59,8 +60,7 @@ function resolveReceiveTarget(config, flags) {
     '';
   const receiveIdType =
     (typeof flags['receive-id-type'] === 'string' && flags['receive-id-type'].trim()) ||
-    config.notifications.defaultReceiveIdType ||
-    'open_id';
+    (/^oc_/i.test(receiveId) ? 'chat_id' : config.notifications.defaultReceiveIdType || 'open_id');
   if (!receiveId) throw new Error('No receive_id found. Bind a user first by messaging the bot, or pass --receive-id.');
   return { receiveId, receiveIdType };
 }
@@ -175,8 +175,8 @@ async function cmdSetup(flags) {
   });
   console.log(JSON.stringify({
     ok: true, configPath: getConfigPath(),
-    feishu: { appId: saved.feishu.appId, appSecret: maskSecret(saved.feishu.appSecret), domain: saved.feishu.domain, proxy: saved.feishu.proxy || '' },
-    security: saved.security, agy: saved.agy, notifications: saved.notifications,
+    feishu: { appId: saved.feishu.appId, appSecret: maskSecret(saved.feishu.appSecret), domain: saved.feishu.domain, proxy: maskProxyUrl(saved.feishu.proxy || '') },
+    security: saved.security, agy: { ...saved.agy, proxy: maskProxyUrl(saved.agy?.proxy || '') }, notifications: saved.notifications,
   }, null, 2));
 }
 
@@ -193,7 +193,8 @@ async function cmdPack(flags) {
   const sensitive = new Set(['config.json', 'state.json', 'user-auth.json']);
   const isExcluded = (name, rel) => (
     name === '.DS_Store' || name === '.env' || name.startsWith('.env.') || sensitive.has(name) ||
-    /\.tmp\./i.test(name) || /\.(?:zip|log|pem|key|db|sqlite|sqlite3)$/i.test(name) ||
+    rel === 'scripts/smoke-test.mjs' || name === 'credentials.json' || /^.*secret.*\.json$/i.test(name) ||
+    /\.tmp\./i.test(name) || /\.(?:zip|log|pem|key|p12|pfx|p8|kdbx|db|sqlite|sqlite3)$/i.test(name) ||
     (rel.startsWith('assets/') && marketing.has(name))
   );
   if (process.platform === 'win32') {
@@ -208,12 +209,14 @@ async function cmdPack(flags) {
     } finally { fs.rmSync(stageRoot, { recursive: true, force: true }); }
   } else {
     execFileSync('zip', [
-      '-r', outPath, folderName, '-x',
+      '-r', '-y', outPath, folderName, '-x',
       `${folderName}/node_modules/*`, `${folderName}/node_modules/**`, `${folderName}/.git/*`, `${folderName}/.git/**`,
       `${folderName}/.github/*`, `${folderName}/.github/**`, `${folderName}/tests/*`, `${folderName}/tests/**`,
+      `${folderName}/scripts/smoke-test.mjs`,
       `${folderName}/assets/keynote-demo.gif`, `${folderName}/assets/hero-banner.svg`, `${folderName}/assets/architecture-flow.svg`,
       `${folderName}/*.zip`, '**/*.zip', '**/.env', '**/.env.*', '**/*.tmp.*',
-      '**/config.json', '**/state.json', '**/user-auth.json', '**/*.db', '**/*.sqlite', '**/*.sqlite3', '**/*.log', '**/*.pem', '**/*.key',
+      '**/config.json', '**/state.json', '**/user-auth.json', '**/credentials.json', '**/*secret*.json',
+      '**/*.db', '**/*.sqlite', '**/*.sqlite3', '**/*.log', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.p8', '**/*.kdbx',
       '*/.DS_Store', '**/.DS_Store',
     ], { cwd: parentDir, stdio: 'pipe' });
   }
@@ -325,8 +328,8 @@ const COMMANDS = {
     outJson({
       configPath: getConfigPath(),
       configured: Boolean(config.feishu.appId && config.feishu.appSecret),
-      feishu: { appId: config.feishu.appId, appSecret: maskSecret(config.feishu.appSecret), domain: config.feishu.domain, proxy: config.feishu.proxy || '' },
-      security: config.security, agy: config.agy, notifications: config.notifications,
+      feishu: { appId: config.feishu.appId, appSecret: maskSecret(config.feishu.appSecret), domain: config.feishu.domain, proxy: maskProxyUrl(config.feishu.proxy || '') },
+      security: config.security, agy: { ...config.agy, proxy: maskProxyUrl(config.agy?.proxy || '') }, notifications: config.notifications,
       daemon: getDaemonStatus(), chatsCount: Object.keys(state.chats || {}).length,
     });
   },

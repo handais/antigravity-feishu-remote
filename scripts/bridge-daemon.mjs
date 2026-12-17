@@ -53,8 +53,14 @@ async function resolveTopicContext(message, chatId, chatType) {
   if (chatType === 'p2p' || !chatId) return { isTopicThread: false, threadRootId: '', sessionKey: chatId };
   let chatMode = message.thread_id ? 'topic' : chatModeCache.get(chatId);
   if (!chatMode && chatId.startsWith('oc_')) {
-    try { chatMode = (await client.im.v1.chat.get({ path: { chat_id: chatId } }))?.data?.chat_mode || 'group'; } catch { chatMode = 'group'; }
-    setBounded(chatModeCache, chatId, chatMode, 500);
+    try {
+      const res = await client.im.v1.chat.get({ path: { chat_id: chatId } });
+      if (res && typeof res.code === 'number' && res.code !== 0) throw new Error(`chat.get code=${res.code}`);
+      chatMode = res?.data?.chat_mode || 'group';
+      setBounded(chatModeCache, chatId, chatMode, 500);
+    } catch {
+      chatMode = 'group';
+    }
   }
   if (chatMode === 'topic') {
     const threadRootId = message.root_id || message.message_id;
@@ -70,11 +76,18 @@ function markMessageSeen(messageId) {
   return false;
 }
 
-function stopWsForRestart() {
+async function stopWsForRestart() {
+  const hadActive = activeRuns.size > 0 || (runner.listPersistentSessions?.().length || 0) > 0;
   for (const running of activeRuns.values()) try { running.controller.abort(); } catch {}
   try { runner.sessionPool?.disposeAll?.({ immediate: true }); } catch {}
   chatQueues.clear();
   try { wsClient.close({ force: true }); } catch {}
+  if (hadActive) {
+    const deadline = Date.now() + 1700;
+    while (Date.now() < deadline && (runner.listPersistentSessions?.().length || 0) > 0) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
 
 const usageTracker = createUsageTracker();
@@ -161,10 +174,12 @@ async function handleIncomingMessage(rawEvent) {
   if (text.startsWith('/') && attachments.length === 0 && await handleSlashCommand(ctx, { text, chatId, openId, messageId, sessionKey: runKey, threadRootId, replyInThread: isTopicThread, config })) return;
 
   let quoted = null;
+  let quoteFetchFailed = false;
   if (message.parent_id) {
     const chatRow = loadState().chats?.[runKey];
     if (!(isTopicThread && message.parent_id === threadRootId && (chatRow?.conversationId || chatRow?.pendingHandoff || chatRow?.originDesktopSession))) {
       try { quoted = await fetchQuotedMessageContext(client, { parentId: message.parent_id, chatKey: chatId || openId }); } catch { quoted = null; }
+      if (quoted?.fetchError) { quoteFetchFailed = true; quoted = null; }
     }
   }
 
@@ -194,7 +209,7 @@ async function handleIncomingMessage(rawEvent) {
   const okDocs = docs.filter((d) => !d.error).length;
   const noteParts = [
     appliedPrefix ? `🧩 已自动附加前缀 \`${appliedPrefix}\`` : '',
-    quoted && (quoted.text || quoted.downloaded?.length > 0) ? '↩️ 已带入引用消息' : '',
+    quoted && (quoted.text || quoted.downloaded?.length > 0) ? '↩️ 已带入引用消息' : (quoteFetchFailed ? '⚠️ 引用消息读取失败（可能缺少 `im:message:readonly` 权限）' : ''),
     docs.length > 0 ? (okDocs > 0 ? `📄 已读取 ${okDocs} 篇云文档` : '⚠️ 云文档读取受限') : '',
     downloaded.length > 0 ? `📎 已接收 ${downloaded.length} 个附件（${kindLabels.join('、')}）` : (failed.length > 0 ? '⚠️ 附件下载失败' : ''),
   ].filter(Boolean);
@@ -222,9 +237,16 @@ const dispatcher = new Lark.EventDispatcher({ logger: createStderrLogger('lark-e
   'im.message.reaction.deleted_v1': async () => {},
 });
 
-const shutdown = (sig) => { console.error(`[feishu-remote] Received ${sig}, shutting down...`); stopWsForRestart(); process.exit(0); };
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+let shuttingDown = false;
+const shutdown = async (sig) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.error(`[feishu-remote] Received ${sig}, shutting down...`);
+  try { await stopWsForRestart(); } catch {}
+  process.exit(0);
+};
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
 process.on('unhandledRejection', (reason) => console.error('[feishu-remote] Unhandled promise rejection:', reason));
 
 setInterval(() => {
@@ -245,8 +267,10 @@ setInterval(() => {
       runner.releasePersistentSession?.(item.key);
       const { chatId: parsedChatId, threadRootId } = parseSessionKey(item.key);
       const targetChatId = parsedChatId.startsWith('oc_') ? parsedChatId : (item.lastP2pChatByOpenId?.[parsedChatId] || '');
-      const targetOpenId = parsedChatId.startsWith('ou_') ? parsedChatId : (cfg.notifications.defaultReceiveId || cfg.security.allowedOpenIds?.[0] || '');
-      void sendCardToTarget(client, { chatId: targetChatId, openId: targetOpenId, replyToMessageId: threadRootId, replyInThread: Boolean(threadRootId), card: buildCard({ title: '🛡️ 临时全权限已到期', template: 'grey', markdown: `临时全权限已到期，系统已自动切回 \`${item.revertedTo}\` 安全模式。`, buttonRows: [[{ label: '⚙️ 打开控制面板', value: { cmd: 'panel' } }]] }) })
+      const fallbackReceiveId = cfg.notifications.defaultReceiveId || cfg.security.allowedOpenIds?.[0] || '';
+      const targetOpenId = parsedChatId.startsWith('ou_') ? parsedChatId : (/^oc_/i.test(fallbackReceiveId) ? '' : fallbackReceiveId);
+      const effectiveChatId = targetChatId || (/^oc_/i.test(fallbackReceiveId) ? fallbackReceiveId : '');
+      void sendCardToTarget(client, { chatId: effectiveChatId, openId: targetOpenId, replyToMessageId: threadRootId, replyInThread: Boolean(threadRootId), card: buildCard({ title: '🛡️ 临时全权限已到期', template: 'grey', markdown: `临时全权限已到期，系统已自动切回 \`${item.revertedTo}\` 安全模式。`, buttonRows: [[{ label: '⚙️ 打开控制面板', value: { cmd: 'panel' } }]] }) })
         .then((sentId) => { if (threadRootId && sentId) recordCardThread(sentId, { sessionKey: item.key, threadRootId, chatId: targetChatId }); }).catch(() => {});
     }
   } catch (err) { console.error('[feishu-remote] Temp-full watcher error:', err?.message || err); }

@@ -381,6 +381,13 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
           drainNextQueuedRun(key, config);
           return;
         }
+        if (sessionPool.isAsyncActive?.(key)) {
+          if (activeRuns.get(key)?.controller === slot.controller) activeRuns.delete(key);
+          const curQ = chatQueues.get(key) || [];
+          curQ.unshift(nextItem);
+          chatQueues.set(key, curQ);
+          return;
+        }
         safeExecute(nextItem.payload, slot);
       }, 150);
       timer.unref?.();
@@ -414,105 +421,114 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
         getStatusMeta: () => ({ cwd: entry?.signature?.cwd || process.cwd(), mode: entry?.signature?.mode || 'auto', effort: entry?.signature?.effort || '', attachmentNote: '🔔 来自后台子代理 / 定时器的异步回信' }),
         heartbeatIntervalMs,
       });
-      stateEntry = { chain: Promise.resolve(), session: null, lastConvId: '', tracker };
+      stateEntry = { chain: Promise.resolve(), session: null, lastConvId: '', pendingOps: 0, tracker };
       asyncStreamStates.set(runKey, stateEntry);
     }
 
+    stateEntry.pendingOps += 1;
     stateEntry.chain = stateEntry.chain.then(async () => {
-      if (evt?.conversationId) stateEntry.lastConvId = evt.conversationId;
-      if (type === 'start') {
-        stateEntry.tracker.clearHeartbeat();
-        stateEntry.tracker.resetAttempt();
-        stateEntry.tracker.state.startedAt = Date.now();
-        stateEntry.tracker.state.lastEventAt = stateEntry.tracker.state.startedAt;
-        stateEntry.session = await createStreamingCardSession(client, {
-          replyTargetMessageId: threadRootId, replyInThread, chatId, openId,
-          title: '🔔 后台协作 / 定时任务有新进展', template: 'wathet',
-          initialStatus: formatToolStatusMarkdown({ cwd: entry?.signature?.cwd || process.cwd(), mode: entry?.signature?.mode || 'auto', effort: entry?.signature?.effort || '', attachmentNote: '🔔 来自后台子代理 / 定时器的异步回信', toolEntries: [] }),
-          initialStream: '_正在整理异步进展..._', footer: '🟢 后台保活监听中', stopButton: false,
-        });
-        recordSentThreads([stateEntry.session?.replyMessageId], { runKey, threadRootId, chatId });
-        stateEntry.tracker.startHeartbeat();
-      }
-      if (type === 'start' || type === 'event') {
-        if (evt) stateEntry.tracker.ingestEvent(evt);
-        return;
-      }
-      if (type === 'result' && result) {
-        stateEntry.tracker.clearHeartbeat();
-        const ts = stateEntry.tracker.state;
-        const isFailed = isExplicitFailureStatus(result.status) || result.exitCode !== 0;
-        const convId = result.conversationId || entry?.conversationId || '';
-        const asyncBoardKind = detectTurnCommandBoard('', result.toolsUsed).kind || (convId && hasRunningChildSubagents(convId) ? 'swarm' : '') || String(sessionPool.getMeta(runKey)?.lastAsyncBoardKind || '');
-        const isScheduleWakeup = asyncBoardKind === 'schedule';
-        const usedSched = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) => String(t || '').toLowerCase() === 'schedule');
-        const pendingSchedule = !isFailed && convId ? getActivePendingSchedule(convId) : null;
-        const stillWaitingSchedule = !isFailed && sessionPool.has(runKey) && (usedSched || Boolean(pendingSchedule));
-        const hasSubagents = !isFailed && Boolean(convId && hasRunningChildSubagents(convId));
-        const stillRunningBg = hasSubagents || stillWaitingSchedule;
-        const errDetail = result.stderr || result.error || result.finishedReason || `exit code ${result.exitCode}`;
-        const body = isFailed
-          ? (result.response ? `${result.response}\n\n---\n**错误信息：**\n\`\`\`\n${errDetail}\n\`\`\`` : `\`\`\`\n${errDetail}\n\`\`\``)
-          : (result.response || ts.liveText.trim() || (isScheduleWakeup ? '_（定时任务已触发，无附加文本输出）_' : '_（后台协作唤醒完成，无附加文本输出）_'));
-
-        const isParked = sessionPool.has(runKey);
-        const usageText = formatUsageSummary(ts.turnUsage.steps > 0 ? ts.turnUsage : result.usage);
-        const quotaWarning = usageTracker?.getLowQuotaFooterWarning?.({ model: entry?.signature?.model || cfg?.agy?.defaultModel || '' }) || '';
-        const transcriptCtx = !ts.lastStepUsage && convId ? readTranscriptCommandTelemetry(convId, { maxTailBytes: 128 * 1024 }).lastContextTokens : 0;
-        const contextWarning = formatLargeContextWarning(resolveContextTokenCount({ lastStepUsage: ts.lastStepUsage, transcriptContextTokens: transcriptCtx, resultUsage: result.usage }));
-        const footerParts = [
-          `耗时 ${((Date.now() - ts.startedAt) / 1000).toFixed(1)}s`,
-          ...(result.toolsUsed?.length > 0 ? [`工具 ${result.toolsUsed.length} 次`] : []),
-          ...(usageText ? [usageText] : []),
-          ...(quotaWarning ? [quotaWarning] : []),
-          ...(contextWarning ? [contextWarning] : []),
-          ...(isParked ? ['🟢 后台保活中'] : []),
-          ...(result.conversationId ? [`会话 ${result.conversationId.slice(0, 8)}`] : []),
-        ];
-        const buttons = [
-          ...(asyncBoardKind === 'swarm' ? [{ label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } }] : []),
-          ...(asyncBoardKind === 'schedule' ? [{ label: '⏰ 定时看板', value: { cmd: 'cmd_board', board: 'schedule' } }] : []),
-          ...(contextWarning && !isFailed && !stillRunningBg ? [{ label: '🗜️ 压缩上下文', value: { cmd: 'run_agy_cmd', arg: '/compact' } }] : []),
-          ...(isParked ? [{ label: '🔌 释放保活', value: { cmd: 'stop_keepalive' } }] : []),
-          { label: '⚙️ 控制面板', value: { cmd: 'panel' } },
-        ];
-        const cardTitle = isFailed
-          ? (isScheduleWakeup ? '❌ 定时任务执行异常' : '❌ 后台协作异常')
-          : stillWaitingSchedule
-            ? (pendingSchedule?.kind === 'timer' && pendingSchedule.remainingSeconds > 0 ? `⏰ 定时等待中（约 ${pendingSchedule.remainingSeconds}s 后继续）` : pendingSchedule?.kind === 'cron' && pendingSchedule.cronExpression ? `⏰ 定时任务运行中（${pendingSchedule.cronExpression}）` : '⏰ 定时任务等待中（保活中）')
-            : hasSubagents ? '🔄 后台协作新进展（进行中）' : isScheduleWakeup ? '⏰ 定时任务已触发' : '✅ 后台协作新进展（已完成）';
-
-        let sentIds = [];
-        if (stateEntry.session) {
-          sentIds = await stateEntry.session.finish({ title: cardTitle, template: isFailed ? 'red' : stillRunningBg ? 'wathet' : 'green', markdown: body, footer: footerParts.join(' · '), buttonRows: chunkButtons(buttons, 3), chatId, openId, replyTargetMessageId: threadRootId, replyInThread });
-          recordSentThreads(sentIds, { runKey, threadRootId, chatId });
+      try {
+        if (evt?.conversationId) stateEntry.lastConvId = evt.conversationId;
+        if (type === 'start') {
+          stateEntry.tracker.clearHeartbeat();
+          stateEntry.tracker.resetAttempt();
+          stateEntry.tracker.state.startedAt = Date.now();
+          stateEntry.tracker.state.lastEventAt = stateEntry.tracker.state.startedAt;
+          stateEntry.session = await createStreamingCardSession(client, {
+            replyTargetMessageId: threadRootId, replyInThread, chatId, openId,
+            title: '🔔 后台协作 / 定时任务有新进展', template: 'wathet',
+            initialStatus: formatToolStatusMarkdown({ cwd: entry?.signature?.cwd || process.cwd(), mode: entry?.signature?.mode || 'auto', effort: entry?.signature?.effort || '', attachmentNote: '🔔 来自后台子代理 / 定时器的异步回信', toolEntries: [] }),
+            initialStream: '_正在整理异步进展..._', footer: '🟢 后台保活监听中', stopButton: false,
+          });
+          recordSentThreads([stateEntry.session?.replyMessageId], { runKey, threadRootId, chatId });
+          stateEntry.tracker.startHeartbeat();
         }
-        const latestMeta = sessionPool.getMeta(runKey);
-        const pMsgId = String(latestMeta.pendingUserMessageId || meta.pendingUserMessageId || '');
-        const pReactId = String(latestMeta.pendingReactionId || meta.pendingReactionId || '');
-        if (isFailed) {
-          if (pMsgId && pReactId) void removeMessageReaction(client, { messageId: pMsgId, reactionId: pReactId });
-          sessionPool.updateMeta(runKey, { pendingUserMessageId: '', pendingReactionId: '' });
-        } else if (!stillRunningBg) {
-          if (pMsgId) {
+        if (type === 'start' || type === 'event') {
+          if (evt) stateEntry.tracker.ingestEvent(evt);
+          return;
+        }
+        if (type === 'result' && result) {
+          stateEntry.tracker.clearHeartbeat();
+          const ts = stateEntry.tracker.state;
+          const isFailed = isExplicitFailureStatus(result.status) || result.exitCode !== 0;
+          const convId = result.conversationId || entry?.conversationId || '';
+          const asyncBoardKind = detectTurnCommandBoard('', result.toolsUsed).kind || (convId && hasRunningChildSubagents(convId) ? 'swarm' : '') || String(sessionPool.getMeta(runKey)?.lastAsyncBoardKind || '');
+          const isScheduleWakeup = asyncBoardKind === 'schedule';
+          const usedSched = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) => String(t || '').toLowerCase() === 'schedule');
+          const pendingSchedule = !isFailed && convId ? getActivePendingSchedule(convId) : null;
+          const stillWaitingSchedule = !isFailed && sessionPool.has(runKey) && (usedSched || Boolean(pendingSchedule));
+          const hasSubagents = !isFailed && Boolean(convId && hasRunningChildSubagents(convId));
+          const stillRunningBg = hasSubagents || stillWaitingSchedule;
+          const errDetail = result.stderr || result.error || result.finishedReason || `exit code ${result.exitCode}`;
+          const body = isFailed
+            ? (result.response ? `${result.response}\n\n---\n**错误信息：**\n\`\`\`\n${errDetail}\n\`\`\`` : `\`\`\`\n${errDetail}\n\`\`\``)
+            : (result.response || ts.liveText.trim() || (isScheduleWakeup ? '_（定时任务已触发，无附加文本输出）_' : '_（后台协作唤醒完成，无附加文本输出）_'));
+
+          const isParked = sessionPool.has(runKey);
+          const usageText = formatUsageSummary(ts.turnUsage.steps > 0 ? ts.turnUsage : result.usage);
+          const quotaWarning = usageTracker?.getLowQuotaFooterWarning?.({ model: entry?.signature?.model || cfg?.agy?.defaultModel || '' }) || '';
+          const transcriptCtx = !ts.lastStepUsage && convId ? readTranscriptCommandTelemetry(convId, { maxTailBytes: 128 * 1024 }).lastContextTokens : 0;
+          const contextWarning = formatLargeContextWarning(resolveContextTokenCount({ lastStepUsage: ts.lastStepUsage, transcriptContextTokens: transcriptCtx, resultUsage: result.usage }));
+          const footerParts = [
+            `耗时 ${((Date.now() - ts.startedAt) / 1000).toFixed(1)}s`,
+            ...(result.toolsUsed?.length > 0 ? [`工具 ${result.toolsUsed.length} 次`] : []),
+            ...(usageText ? [usageText] : []),
+            ...(quotaWarning ? [quotaWarning] : []),
+            ...(contextWarning ? [contextWarning] : []),
+            ...(isParked ? ['🟢 后台保活中'] : []),
+            ...(result.conversationId ? [`会话 ${result.conversationId.slice(0, 8)}`] : []),
+          ];
+          const buttons = [
+            ...(asyncBoardKind === 'swarm' ? [{ label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } }] : []),
+            ...(asyncBoardKind === 'schedule' ? [{ label: '⏰ 定时看板', value: { cmd: 'cmd_board', board: 'schedule' } }] : []),
+            ...(contextWarning && !isFailed && !stillRunningBg ? [{ label: '🗜️ 压缩上下文', value: { cmd: 'run_agy_cmd', arg: '/compact' } }] : []),
+            ...(isParked ? [{ label: '🔌 释放保活', value: { cmd: 'stop_keepalive' } }] : []),
+            { label: '⚙️ 控制面板', value: { cmd: 'panel' } },
+          ];
+          const cardTitle = isFailed
+            ? (isScheduleWakeup ? '❌ 定时任务执行异常' : '❌ 后台协作异常')
+            : stillWaitingSchedule
+              ? (pendingSchedule?.kind === 'timer' && pendingSchedule.remainingSeconds > 0 ? `⏰ 定时等待中（约 ${pendingSchedule.remainingSeconds}s 后继续）` : pendingSchedule?.kind === 'cron' && pendingSchedule.cronExpression ? `⏰ 定时任务运行中（${pendingSchedule.cronExpression}）` : '⏰ 定时任务等待中（保活中）')
+              : hasSubagents ? '🔄 后台协作新进展（进行中）' : isScheduleWakeup ? '⏰ 定时任务已触发' : '✅ 后台协作新进展（已完成）';
+
+          let sentIds = [];
+          if (stateEntry.session) {
+            sentIds = await stateEntry.session.finish({ title: cardTitle, template: isFailed ? 'red' : stillRunningBg ? 'wathet' : 'green', markdown: body, footer: footerParts.join(' · '), buttonRows: chunkButtons(buttons, 3), chatId, openId, replyTargetMessageId: threadRootId, replyInThread });
+            recordSentThreads(sentIds, { runKey, threadRootId, chatId });
+          }
+          const latestMeta = sessionPool.getMeta(runKey);
+          const pMsgId = String(latestMeta.pendingUserMessageId || meta.pendingUserMessageId || '');
+          const pReactId = String(latestMeta.pendingReactionId || meta.pendingReactionId || '');
+          if (isFailed) {
+            if (pMsgId && pReactId) void removeMessageReaction(client, { messageId: pMsgId, reactionId: pReactId });
             sessionPool.updateMeta(runKey, { pendingUserMessageId: '', pendingReactionId: '' });
-            if (pReactId) await removeMessageReaction(client, { messageId: pMsgId, reactionId: pReactId });
-            void addMessageReaction(client, { messageId: pMsgId, emojiType: 'DONE' });
-          } else if (Array.isArray(sentIds) && sentIds.length > 0) {
-            void addMessageReaction(client, { messageId: sentIds.at(-1), emojiType: 'DONE' });
+          } else if (!stillRunningBg) {
+            if (pMsgId) {
+              sessionPool.updateMeta(runKey, { pendingUserMessageId: '', pendingReactionId: '' });
+              if (pReactId) await removeMessageReaction(client, { messageId: pMsgId, reactionId: pReactId });
+              void addMessageReaction(client, { messageId: pMsgId, emojiType: 'DONE' });
+            } else if (Array.isArray(sentIds) && sentIds.length > 0) {
+              void addMessageReaction(client, { messageId: sentIds.at(-1), emojiType: 'DONE' });
+            }
+          }
+          if (usageTracker) void usageTracker.refreshInBackground(cfg);
+          drainNextQueuedRun(runKey, cfg);
+        }
+      } catch (err) {
+        console.error('[feishu-remote] async stream card error:', err);
+        if (type === 'result') {
+          if (usageTracker) void usageTracker.refreshInBackground(cfg);
+          drainNextQueuedRun(runKey, cfg);
+        }
+      } finally {
+        stateEntry.pendingOps = Math.max(0, stateEntry.pendingOps - 1);
+        if (type === 'result') {
+          stateEntry.tracker.clearHeartbeat();
+          stateEntry.session = null;
+          if (asyncStreamStates.get(runKey) === stateEntry && stateEntry.pendingOps === 0) {
+            asyncStreamStates.delete(runKey);
           }
         }
-        asyncStreamStates.delete(runKey);
-        if (usageTracker) void usageTracker.refreshInBackground(cfg);
-        drainNextQueuedRun(runKey, cfg);
-      }
-    }).catch((err) => {
-      console.error('[feishu-remote] async stream card error:', err);
-      if (type === 'result') {
-        stateEntry.tracker.clearHeartbeat();
-        asyncStreamStates.delete(runKey);
-        if (usageTracker) void usageTracker.refreshInBackground(cfg);
-        drainNextQueuedRun(runKey, cfg);
       }
     });
   };
@@ -549,7 +565,8 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       });
       activeRunEntry.cwd = chatState.cwd || '';
       activeRunEntry.conversationId = chatState.conversationId || '';
-      if (expiredTempFull) sessionPool.release(runKey, { immediate: true });
+      const startGeneration = Number(chatState.sessionGeneration || 0);
+      if (expiredTempFull) sessionPool.release(runKey, { immediate: true, force: true });
 
       const pendingHandoff = chatState.pendingHandoff || null;
       const hadConversationId = Boolean(chatState.conversationId);
@@ -565,13 +582,14 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       if (isCompactTurn) {
         const oldConvId = chatState.conversationId;
         const focusNote = String(text || '').trim().replace(/^\[agy\]\s*/i, '').replace(/^\/compact\s*/i, '').trim();
-        sessionPool.release(runKey, { immediate: true });
+        sessionPool.release(runKey, { immediate: true, force: true });
         const compactInfo = buildCompactHandoffContext({ conversationId: oldConvId, cwd: chatState.cwd, lastTurnArtifacts: chatState.lastTurnArtifacts, focusNote });
         updateState((fresh) => {
           const target = getOrCreateChatState(fresh, runKey, config);
           recordRecentConversation(target, oldConvId, focusNote ? `压缩前：${focusNote.slice(0, 40)}` : '上下文压缩前会话', { cwd: target.cwd, originDesktopId: target.originDesktopSession?.id || '', originDesktopTitle: target.originDesktopSession?.title || '' });
           target.conversationId = '';
           target.persistentSession = false;
+          target.sessionGeneration = (Number(target.sessionGeneration) || 0) + 1;
           target.pendingHandoff = { id: oldConvId, title: `压缩接力 (${oldConvId.slice(0, 8)})`, source: 'compact', contextBlock: compactInfo.contextBlock, createdAt: Date.now() };
         });
         const prevTokensNote = compactInfo.previousContextTokens > 0 ? `（压缩前约 \`${formatTokenCount(compactInfo.previousContextTokens)}\` tokens，` : '（';
@@ -638,9 +656,11 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       let effectiveConversationId = chatState.conversationId || '';
       let staleConversationReset = false;
 
+      const turnAddDirs = Array.isArray(chatState.addDirs) ? chatState.addDirs : [];
+      const turnSettings = chatState.sessionSettings || config?.agy?.sessionSettings || null;
       const executeAttempt = (effortValue) => usePersistent
-        ? sessionPool.runTurn({ runKey, prompt: promptToRun, cwd: chatState.cwd, conversationId: effectiveConversationId, mode: turnOverrides.effectiveMode, model: chatState.model, effort: effortValue, timeoutSeconds: effectiveTimeout, config: effectiveConfig, bridgeMeta, meta: { chatId, openId, sessionKey: runKey, threadRootId, replyInThread, config: effectiveConfig }, signal: controller.signal, onEvent: tracker.ingestEvent })
-        : runAgyTurn({ prompt: promptToRun, cwd: chatState.cwd, conversationId: effectiveConversationId, mode: turnOverrides.effectiveMode, model: chatState.model, effort: effortValue, config: effectiveConfig, bridgeMeta, signal: controller.signal, onEvent: tracker.ingestEvent });
+        ? sessionPool.runTurn({ runKey, prompt: promptToRun, cwd: chatState.cwd, conversationId: effectiveConversationId, mode: turnOverrides.effectiveMode, model: chatState.model, effort: effortValue, addDirs: turnAddDirs, settings: turnSettings, timeoutSeconds: effectiveTimeout, config: effectiveConfig, bridgeMeta, meta: { chatId, openId, sessionKey: runKey, threadRootId, replyInThread, config: effectiveConfig }, signal: controller.signal, onEvent: tracker.ingestEvent })
+        : runAgyTurn({ prompt: promptToRun, cwd: chatState.cwd, conversationId: effectiveConversationId, mode: turnOverrides.effectiveMode, model: chatState.model, effort: effortValue, addDirs: turnAddDirs, settings: turnSettings, config: effectiveConfig, bridgeMeta, signal: controller.signal, onEvent: tracker.ingestEvent });
 
       let result = await executeAttempt(actualEffort);
       if (isConversationNotFoundError(result, effectiveConversationId) && !controller.signal.aborted) {
@@ -685,23 +705,27 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       const usedAsyncTools = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) => ASYNC_ORCHESTRATION_TOOLS.has(String(t || '').toLowerCase()));
 
       let freshChat = { ...chatState };
+      let generationChanged = false;
       updateState((fresh) => {
         const target = getOrCreateChatState(fresh, runKey, config);
-        if (pendingHandoff && shouldClearPendingHandoff({ hadConversationId, result })) target.pendingHandoff = null;
+        generationChanged = Number(target.sessionGeneration || 0) !== startGeneration;
         if (result.conversationId) {
-          target.conversationId = result.conversationId;
           recordRecentConversation(target, result.conversationId, summaryText, { cwd: target.cwd, originDesktopId: target.originDesktopSession?.id || '', originDesktopTitle: target.originDesktopSession?.title || '' });
         }
-        if (modifiedFiles.length > 0) target.lastTurnArtifacts = { conversationId: result.conversationId || target.conversationId || '', cwd: target.cwd, files: modifiedFiles, updatedAt: Date.now() };
-        if (drift.drifted && drift.detail && target.originDesktopSession) {
-          target.originDesktopSession.lastNotifiedModifiedMs = Math.max(Number(target.originDesktopSession.lastNotifiedModifiedMs || 0), Number(drift.detail.lastModifiedMs || 0));
-          target.originDesktopSession.lastNotifiedStepCount = Math.max(Number(target.originDesktopSession.lastNotifiedStepCount || 0), Number(drift.detail.stepCount || 0));
+        if (!generationChanged) {
+          if (pendingHandoff && shouldClearPendingHandoff({ hadConversationId, result })) target.pendingHandoff = null;
+          if (result.conversationId) target.conversationId = result.conversationId;
+          if (modifiedFiles.length > 0) target.lastTurnArtifacts = { conversationId: result.conversationId || target.conversationId || '', cwd: target.cwd, files: modifiedFiles, updatedAt: Date.now() };
+          if (drift.drifted && drift.detail && target.originDesktopSession) {
+            target.originDesktopSession.lastNotifiedModifiedMs = Math.max(Number(target.originDesktopSession.lastNotifiedModifiedMs || 0), Number(drift.detail.lastModifiedMs || 0));
+            target.originDesktopSession.lastNotifiedStepCount = Math.max(Number(target.originDesktopSession.lastNotifiedStepCount || 0), Number(drift.detail.stepCount || 0));
+          }
+          if ((usedAsyncTools || isAsyncWorkflowPrompt(text)) && !target.persistentSession) target.persistentSession = true;
         }
-        if ((usedAsyncTools || isAsyncWorkflowPrompt(text)) && !target.persistentSession) target.persistentSession = true;
         freshChat = { ...target };
       });
 
-      const finalConvId = result.conversationId || freshChat.conversationId || '';
+      const finalConvId = generationChanged ? (result.conversationId || '') : (result.conversationId || freshChat.conversationId || '');
       const hasSubagents = !result.aborted && Boolean(finalConvId && hasRunningChildSubagents(finalConvId));
       // Release /goal's auto-elevated --dangerously-skip-permissions process if no background workflow remains
       if (turnOverrides.goalAutoFull && !usedAsyncTools && !hasSubagents && !freshChat.persistentSession) {
@@ -890,7 +914,7 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
     sessionPool,
     hasPersistentSession: (runKey) => sessionPool.has(runKey),
     listPersistentSessions: () => sessionPool.listSessions(),
-    releasePersistentSession: (runKey) => sessionPool.release(runKey),
+    releasePersistentSession: (runKey, opts) => sessionPool.release(runKey, opts),
     getQueueForChat,
     totalQueuedCount,
     enqueueOrExecutePrompt,

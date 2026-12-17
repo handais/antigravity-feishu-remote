@@ -80,6 +80,7 @@ import {
   normalizeTempMinutes,
   parseTimeoutArg,
   replySimpleCard,
+  resetChatToNewSession,
   resolveDefaultTopicChatId,
   resolveEffectiveTimeoutSeconds,
 } from './bridge-helpers.mjs';
@@ -323,6 +324,7 @@ export async function handleSlashCommand(
     const lines = [
       threadRootId ? `- **所属话题**：\`${threadRootId.slice(0, 12)}\`（独立并行会话）` : '',
       `- **工作目录**：\`${chatState.cwd}\``,
+      Array.isArray(chatState.addDirs) && chatState.addDirs.length > 0 ? `- **附加目录**：\`${chatState.addDirs.length}\` 个（${chatState.addDirs.slice(0, 3).map((d) => `\`${path.basename(d) || d}\``).join('、')}${chatState.addDirs.length > 3 ? '…' : ''}）` : '',
       `- **执行模式**：${modeText}`,
       `- **单轮超时**：\`${formatTimeoutLabel(resolveEffectiveTimeoutSeconds(chatState, config))}\``,
       `- **当前模型**：\`${chatState.model || 'default (随 CLI 配置)'}\``,
@@ -390,10 +392,7 @@ export async function handleSlashCommand(
 
   if (cmd === '/new') {
     runner?.releasePersistentSession?.(runKey);
-    persistChatMutation((c) => {
-      c.conversationId = ''; c.persistentSession = false; c.pendingHandoff = null;
-      c.pendingCommand = null; c.originDesktopSession = null; c.lastTurnArtifacts = null; c.topicClosed = false;
-    });
+    persistChatMutation(resetChatToNewSession);
     await replyCard(client, { messageId, card: buildNewSessionCard({ chatState, config, threadRootId }) });
     return true;
   }
@@ -522,8 +521,8 @@ export async function handleSlashCommand(
       try { if (fs.statSync(matched.cwd).isDirectory()) cwdSynced = matched.cwd; } catch {}
     }
     persistChatMutation((c) => {
-      c.conversationId = targetId; c.persistentSession = false; c.pendingHandoff = null;
-      c.pendingCommand = null; c.originDesktopSession = null; c.lastTurnArtifacts = null; c.topicClosed = false;
+      resetChatToNewSession(c);
+      c.conversationId = targetId;
       if (cwdSynced) c.cwd = cwdSynced;
     });
     const mdLines = [`当前对话已绑定到 \`${targetId}\`。`];
@@ -610,6 +609,75 @@ export async function handleSlashCommand(
     return true;
   }
 
+  if (cmd === '/add-dir' || cmd === '/adddir') {
+    const sub = arg.trim();
+    const currentDirs = Array.isArray(chatState.addDirs) ? [...chatState.addDirs] : [];
+    const saveDirs = (nextDirs) => persistChatMutation((t) => { t.addDirs = nextDirs; });
+    if (!sub || /^list$/i.test(sub)) {
+      const listText = currentDirs.length === 0 ? '_（当前未附加额外参考目录）_' : currentDirs.map((d, i) => `${i + 1}. \`${d}\``).join('\n');
+      await replySimple({
+        title: '📂 会话附加目录 (--add-dir)', template: 'blue',
+        markdown: [`当前主目录：\`${chatState.cwd}\``, '', listText, '', '用法：`/add-dir <路径>` · `/add-dir rm <序号|路径>` · `/add-dir clear`'].join('\n'),
+      });
+      return true;
+    }
+    if (/^(clear|reset|none)$/i.test(sub)) {
+      saveDirs([]);
+      runner?.releasePersistentSession?.(runKey);
+      await replySimple({ title: '🧹 已清空附加目录', template: 'green', markdown: '已清空当前会话的所有 `--add-dir` 附加目录，下轮对话生效。' });
+      return true;
+    }
+    const rmMatch = sub.match(/^(?:rm|remove|del)\s+(.+)$/i);
+    if (rmMatch) {
+      const targetArg = rmMatch[1].trim();
+      let nextDirs;
+      if (/^\d+$/.test(targetArg)) {
+        const idx = Number(targetArg) - 1;
+        if (idx < 0 || idx >= currentDirs.length) {
+          await replySimple({ title: '⚠️ 序号无效', template: 'orange', markdown: `未找到序号 \`${targetArg}\`（共 ${currentDirs.length} 个附加目录）。` });
+          return true;
+        }
+        nextDirs = currentDirs.filter((_, i) => i !== idx);
+      } else {
+        const resolvedRm = expandHomePath(targetArg, chatState.cwd);
+        const canonicalRm = canonicalizeDirPath(resolvedRm);
+        nextDirs = currentDirs.filter((d) => canonicalizeDirPath(d) !== canonicalRm && d !== targetArg);
+      }
+      if (nextDirs.length === currentDirs.length) {
+        await replySimple({ title: '⚠️ 未找到目录', template: 'orange', markdown: `当前附加列表中未匹配到 \`${targetArg}\`。` });
+        return true;
+      }
+      saveDirs(nextDirs);
+      runner?.releasePersistentSession?.(runKey);
+      await replySimple({ title: '✅ 已移除附加目录', template: 'green', markdown: `剩余附加目录 \`${nextDirs.length}\` 个（下轮对话生效）。` });
+      return true;
+    }
+    const resolved = expandHomePath(sub, chatState.cwd);
+    try {
+      if (!fs.statSync(resolved).isDirectory()) throw new Error('not a directory');
+    } catch {
+      await replySimple({ title: '❌ 目录不存在', template: 'red', markdown: `路径不存在或不是目录：\`${resolved}\`` });
+      return true;
+    }
+    const canonical = canonicalizeDirPath(resolved);
+    if (currentDirs.some((d) => canonicalizeDirPath(d) === canonical)) {
+      await replySimple({ title: 'ℹ️ 目录已存在', template: 'blue', markdown: `该目录已在当前会话附加列表中：\`${resolved}\`` });
+      return true;
+    }
+    if (currentDirs.length >= 8) {
+      await replySimple({ title: '⚠️ 已达上限', template: 'orange', markdown: '单个会话最多附加 8 个额外目录，请先 `/add-dir rm <序号>` 或 `/add-dir clear`。' });
+      return true;
+    }
+    const nextDirs = [...currentDirs, resolved];
+    saveDirs(nextDirs);
+    runner?.releasePersistentSession?.(runKey);
+    await replySimple({
+      title: '📂 已附加参考目录', template: 'green',
+      markdown: [`- 新增目录：\`${resolved}\``, `- 当前共 \`${nextDirs.length}\` 个（将随 \`--add-dir\` 传入下一轮 ` + '`agy` 会话）'].join('\n'),
+    });
+    return true;
+  }
+
   if (cmd === '/mode') {
     if (!arg) {
       const isTempFull = chatState.mode === 'full' && Number(chatState.fullExpiresAt || 0) > Date.now();
@@ -675,13 +743,15 @@ export async function handleSlashCommand(
   if (cmd === '/effort') {
     if (!arg) { await replyCard(client, { messageId, card: buildEffortCard(chatState.effort || config.agy.defaultEffort || '') }); return true; }
     const normalized = arg.trim().toLowerCase();
-    const isDefault = ['default', 'auto', 'reset', 'off'].includes(normalized);
-    if (!isDefault && !VALID_EFFORTS.includes(normalized)) {
+    const isDefault = ['default', 'auto', 'reset'].includes(normalized);
+    const resolvedEffort = normalized === 'off' ? 'none' : normalized;
+    if (!isDefault && !VALID_EFFORTS.includes(resolvedEffort)) {
       await replySimple({ title: '❌ 无效推理强度', template: 'red', markdown: `不支持的强度 \`${arg}\`。\n可选：\`${VALID_EFFORTS.join('` · `')}\` · \`default\``, buttonRows: [[{ label: '🎛️ 选择推理强度', value: { cmd: 'effort_menu' } }]] });
       return true;
     }
-    persistChatMutation((c) => { c.effort = isDefault ? '' : normalized; });
-    await replySimple({ title: '🎛️ 已切换推理强度', template: 'green', markdown: `当前推理强度已设置为：\`${isDefault ? 'default (随 CLI 配置)' : normalized}\``, buttonRows: [[{ label: '⚙️ 控制面板', value: { cmd: 'panel' } }]] });
+    runner?.releasePersistentSession?.(runKey);
+    persistChatMutation((c) => { c.effort = isDefault ? '' : resolvedEffort; });
+    await replySimple({ title: '🎛️ 已切换推理强度', template: 'green', markdown: `当前推理强度已设置为：\`${isDefault ? 'default (随 CLI 配置)' : resolvedEffort}\``, buttonRows: [[{ label: '⚙️ 控制面板', value: { cmd: 'panel' } }]] });
     return true;
   }
 

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { getPluginRoot, loadConfig, loadState, maskSecret, resolveOwnerOpenId, stripProcessProxyEnv } from './lib/config.mjs';
+import { getPluginRoot, loadConfig, loadState, maskProxyUrl, maskSecret, resolveOwnerOpenId, stripProcessProxyEnv } from './lib/config.mjs';
 import { expandHomePath } from './lib/io-utils.mjs';
 import { isSensitiveFilePath } from './lib/security.mjs';
 import { getDaemonStatus, readDaemonLogs, restartDaemon, startDaemon, stopDaemon } from './lib/daemon-ctl.mjs';
@@ -158,7 +158,7 @@ const TARGET_PROPS = {
 };
 const schema = (properties, required) => ({ type: 'object', properties, ...(required ? { required } : {}) });
 
-const TOOLS = [
+export const TOOLS = [
   { name: 'feishu_send_message', description: 'Send a plain text message to the configured Feishu user or chat (auto-replies into the active topic thread when invoked inside a Feishu topic session).', inputSchema: schema({ text: { type: 'string', description: 'Message text to send.' }, ...TARGET_PROPS }, ['text']) },
   { name: 'feishu_send_card', description: 'Send a rich Feishu interactive markdown card to the configured user or chat (auto-replies into the active topic thread when invoked inside a Feishu topic session).', inputSchema: schema({ title: { type: 'string', description: 'Card header title.' }, markdown: { type: 'string', description: 'Card markdown body.' }, color: { type: 'string', description: 'Card header template color (blue, green, orange, red, grey, etc.).' }, ...TARGET_PROPS }, ['title', 'markdown']) },
   { name: 'feishu_send_file', description: 'Upload and send a local image or file to the configured Feishu user or chat (auto-replies into the active topic thread when invoked inside a Feishu topic session).', inputSchema: schema({ file_path: { type: 'string', description: 'Absolute or ~-prefixed path to the local image or file.' }, as_file: { type: 'boolean', description: 'When true, always send as a generic file attachment even if the path is an image.' }, ...TARGET_PROPS }, ['file_path']) },
@@ -174,7 +174,13 @@ const TOOLS = [
 ];
 
 function createMcpServer({ Server, CallToolRequestSchema, ListToolsRequestSchema }) {
-  const server = new Server({ name: 'feishu-remote-tools', version: getPackageVersion() }, { capabilities: { tools: {} } });
+  const server = new Server(
+    { name: 'tools', version: getPackageVersion() },
+    {
+      capabilities: { tools: {} },
+      instructions: 'Feishu Remote Control MCP server: prefer feishu_send_card for rich reports/summaries and feishu_send_message for short text; use feishu_send_file for local images/files (never sensitive credentials); use feishu_list_mobile_sessions / feishu_read_mobile_session to sync mobile CLI progress back to desktop.',
+    },
+  );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -210,7 +216,7 @@ function createMcpServer({ Server, CallToolRequestSchema, ListToolsRequestSchema
       if (name === 'feishu_send_file') {
         const rawPath = String(args.file_path || '').trim();
         if (!rawPath) return toolResult('file_path is required.', true);
-        const resolvedPath = expandHomePath(rawPath);
+        const resolvedPath = expandHomePath(rawPath, process.cwd());
         if (isSensitiveFilePath(resolvedPath)) return toolResult(`Refused to send sensitive file for security protection: ${resolvedPath}`, true);
         const [{ sendLocalMedia }, client] = await Promise.all([loadFeishuApi(), getReusableClient(config)]);
         const target = resolveTarget(args, config);
@@ -279,13 +285,13 @@ function createMcpServer({ Server, CallToolRequestSchema, ListToolsRequestSchema
         }));
         return toolResult({
           configured: Boolean(config.feishu.appId && config.feishu.appSecret),
-          feishu: { appId: config.feishu.appId || '', appSecret: maskSecret(config.feishu.appSecret), domain: config.feishu.domain, proxy: config.feishu.proxy || '' },
-          userAuth: getUserAuthStatus(), security: config.security, agy: config.agy, notifications: config.notifications, daemon: getDaemonStatus(), chats,
+          feishu: { appId: config.feishu.appId || '', appSecret: maskSecret(config.feishu.appSecret), domain: config.feishu.domain, proxy: maskProxyUrl(config.feishu.proxy || '') },
+          userAuth: getUserAuthStatus(), security: config.security, agy: { ...config.agy, proxy: maskProxyUrl(config.agy?.proxy || '') }, notifications: config.notifications, daemon: getDaemonStatus(), chats,
         });
       }
       if (name === 'feishu_manage_bridge') {
         const action = args.action;
-        if (process.env.FEISHU_REMOTE_BRIDGE_CHILD === '1' && (action === 'stop' || action === 'restart')) {
+        if (process.env.FEISHU_REMOTE_BRIDGE_CHILD === '1' && (action === 'stop' || action === 'restart' || (action === 'start' && getDaemonStatus().running))) {
           return toolResult('Refused to stop/restart the Feishu bridge daemon from inside a bridge-spawned child session (doing so would terminate your own parent process). Ask the user to send `/reload` in Feishu instead.', true);
         }
         if (action === 'start') return toolResult({ ok: true, result: startDaemon(), status: getDaemonStatus() });

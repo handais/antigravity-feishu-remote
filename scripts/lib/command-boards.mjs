@@ -1,10 +1,9 @@
 import fs from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { isSafeCliConversationId } from './agy-runner.mjs';
 import { formatTimeoutLabel, resolveEffectiveTimeoutSeconds } from './bridge-helpers.mjs';
 import { resolveRiskyApprovalEnabled } from './config.mjs';
-import { getGeminiRoot } from './desktop-sessions.mjs';
+import { getGeminiRoot, getPooledDb, releasePooled } from './desktop-sessions.mjs';
 import { buildSectionedCard, chunkButtons, getActivePendingCommand, sanitizeForFeishuMarkdown } from './feishu-cards.mjs';
 import { readJsonSafe } from './io-utils.mjs';
 
@@ -72,23 +71,32 @@ export function queryChildConversationsFromDb(conversationId, { maxDepth = 3 } =
   const cached = childDbCache.get(cacheKey);
   if (cached && cached.stamp === stamp) return cached.rows.map((r) => ({ ...r }));
 
-  let db;
+  let pooled = null;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 1000;');
-    const cols = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map((c) => String(c.name || '').trim()));
-    const hasParents = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'").get());
-    if (!cols.has('parent_conversation_id') && !hasParents) return [];
-    const colOr = (c, d) => (cols.has(c) ? c : `${d} AS ${c}`);
-    const fields = ['conversation_id', colOr('title', "''"), colOr('preview', "''"), colOr('step_count', '0'), colOr('last_modified_time', "''"), colOr('status', "''"), colOr('agent_name', "''"), colOr('killed', '0'), colOr('not_fully_idle', '0')];
-    const where = [...(cols.has('parent_conversation_id') ? ['parent_conversation_id = ?'] : []), ...(hasParents ? ['conversation_id IN (SELECT conversation_id FROM conversation_parents WHERE parent_id = ?)'] : [])];
-    const stmt = db.prepare(`SELECT ${fields.join(', ')} FROM conversation_summaries WHERE ${where.join(' OR ')} ${cols.has('last_modified_time') ? 'ORDER BY last_modified_time DESC' : ''} LIMIT 30`);
+    pooled = getPooledDb(dbPath, 1000);
+    if (!pooled) return [];
+    const db = pooled.db;
+    if (!pooled.childMeta || pooled.childMeta.stamp !== pooled.stamp) {
+      const cols = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map((c) => String(c.name || '').trim()));
+      const hasParents = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'").get());
+      if (!cols.has('parent_conversation_id') && !hasParents) {
+        pooled.childMeta = { stamp: pooled.stamp, supported: false, stmt: null, whereCount: 0 };
+      } else {
+        const colOr = (c, d) => (cols.has(c) ? c : `${d} AS ${c}`);
+        const fields = ['conversation_id', colOr('title', "''"), colOr('preview', "''"), colOr('step_count', '0'), colOr('last_modified_time', "''"), colOr('status', "''"), colOr('agent_name', "''"), colOr('killed', '0'), colOr('not_fully_idle', '0')];
+        const where = [...(cols.has('parent_conversation_id') ? ['parent_conversation_id = ?'] : []), ...(hasParents ? ['conversation_id IN (SELECT conversation_id FROM conversation_parents WHERE parent_id = ?)'] : [])];
+        const stmt = db.prepare(`SELECT ${fields.join(', ')} FROM conversation_summaries WHERE ${where.join(' OR ')} ${cols.has('last_modified_time') ? 'ORDER BY last_modified_time DESC' : ''} LIMIT 30`);
+        pooled.childMeta = { stamp: pooled.stamp, supported: true, stmt, whereCount: where.length };
+      }
+    }
+    if (!pooled.childMeta.supported) return [];
+    const { stmt, whereCount } = pooled.childMeta;
     const visited = new Set([conversationId]), results = [];
     let frontier = [conversationId];
     for (let depth = 1; depth <= hops && frontier.length > 0 && results.length < 30; depth += 1) {
       const nextFrontier = [];
       for (const pid of frontier) {
-        for (const r of stmt.all(...(where.length === 2 ? [pid, pid] : [pid]))) {
+        for (const r of stmt.all(...(whereCount === 2 ? [pid, pid] : [pid]))) {
           const cid = String(r.conversation_id || '').trim();
           if (!cid || visited.has(cid)) continue;
           visited.add(cid); nextFrontier.push(cid);
@@ -103,7 +111,7 @@ export function queryChildConversationsFromDb(conversationId, { maxDepth = 3 } =
     childDbCache.set(cacheKey, { stamp, rows: results });
     return results.map((r) => ({ ...r }));
   } catch { return []; }
-  finally { try { db?.close(); } catch {} }
+  finally { releasePooled(pooled); }
 }
 
 export const hasRunningChildSubagents = (conversationId) =>
@@ -177,8 +185,14 @@ function applyTranscriptLines(acc, lines) {
           acc.workerMap.set(w, ex);
         }
       } else if (name === 'invoke_subagent') {
-        const w = String(args.Role || args.TypeName || 'subagent').trim();
-        acc.workerMap.set(`sub:${w}:${acc.workerMap.size + 1}`, { name: w, model: args.Model && args.Model !== 'inherit' ? String(args.Model).trim() : '', brief: args.Prompt ? truncateText(args.Prompt, 120) : '', status: 'invoked', source: 'subagent' });
+        const items = Array.isArray(args.Subagents) ? args.Subagents : [args];
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const w = String(item.Role || item.TypeName || 'subagent').trim();
+          const model = item.Model && item.Model !== 'inherit' ? String(item.Model).trim() : '';
+          const brief = item.Prompt ? truncateText(item.Prompt, 120) : '';
+          acc.workerMap.set(`sub:${w}:${acc.workerMap.size + 1}`, { name: w, model, brief, status: 'invoked', source: 'subagent' });
+        }
       } else if (name === 'manage_subagents' && String(args.Action || '').trim().toLowerCase() === 'kill_all') {
         for (const w of acc.workerMap.values()) if (w.source === 'subagent') w.status = 'killed';
       } else if (name === 'schedule') {
@@ -235,12 +249,14 @@ export function readTranscriptCommandTelemetry(conversationId, { maxTailBytes = 
   let stat;
   try { stat = fs.statSync(transcriptPath, { bigint: true }); } catch { return empty; }
   const mtimeMs = Number(stat.mtimeMs), size = Number(stat.size), cap = Math.max(1024, Number(maxTailBytes) || 1024 * 1024);
-  const cacheKey = `${transcriptPath}:${cap}`, cached = telemetryCache.get(cacheKey);
-  if (cached && cached.ino === stat.ino && cached.size === size && cached.mtimeNs === stat.mtimeNs) return finalizeTelemetry(cached.acc, mtimeMs, now);
+  const cacheKey = transcriptPath, cached = telemetryCache.get(cacheKey);
+  const canReuseCached = Boolean(cached && cached.ino === stat.ino && (cached.cap >= cap || size <= cached.cap));
+  if (canReuseCached && cached.size === size && cached.mtimeNs === stat.mtimeNs) return finalizeTelemetry(cached.acc, mtimeMs, now);
   try {
-    let acc, nextOffset = size;
-    if (cached && cached.ino === stat.ino && size >= cached.offset && size - cached.offset <= 512 * 1024) {
+    let acc, nextOffset = size, effectiveCap = cap;
+    if (canReuseCached && size >= cached.offset && size - cached.offset <= 512 * 1024) {
       acc = cached.acc;
+      effectiveCap = Math.max(cached.cap || 0, cap);
       if (size === cached.offset) {
         nextOffset = cached.offset;
       } else {
@@ -282,7 +298,7 @@ export function readTranscriptCommandTelemetry(conversationId, { maxTailBytes = 
       }
     }
     if (telemetryCache.size > 64) telemetryCache.delete(telemetryCache.keys().next().value);
-    telemetryCache.set(cacheKey, { ino: stat.ino, size, offset: nextOffset, mtimeNs: stat.mtimeNs, acc });
+    telemetryCache.set(cacheKey, { ino: stat.ino, size, offset: nextOffset, mtimeNs: stat.mtimeNs, cap: effectiveCap, acc });
     return finalizeTelemetry(acc, mtimeMs, now);
   } catch { return empty; }
 }

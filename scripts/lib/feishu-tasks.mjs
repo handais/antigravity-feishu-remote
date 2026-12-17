@@ -1,8 +1,11 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { getPluginRoot, loadUserAuth, saveUserAuth, stripProcessProxyEnv } from './config.mjs';
+
+const execFileAsync = promisify(execFile);
 
 export const DEFAULT_OAUTH_PORT = 18923;
 export const DEFAULT_OAUTH_REDIRECT_URI = `http://127.0.0.1:${DEFAULT_OAUTH_PORT}/callback`;
@@ -21,6 +24,34 @@ function syncFeishuProxyEnv(feishuProxy = '') {
   const curHttps = String(process.env.https_proxy || process.env.HTTPS_PROXY || '').trim();
   if (!process.env.all_proxy && !process.env.ALL_PROXY && curHttp === desired && curHttps === desired) return;
   stripProcessProxyEnv(desired);
+}
+
+async function fetchJsonWithOptionalProxy(url, { method = 'GET', headers = {}, body = undefined, proxy = '', timeoutMs = 15_000 } = {}) {
+  const cleanProxy = String(proxy || '').trim();
+  if (cleanProxy) {
+    try {
+      const curlArgs = ['-sS', '-L', '--max-time', String(Math.max(2, Math.ceil(timeoutMs / 1000))), '-X', method, '-w', '\n%{http_code}'];
+      for (const [k, v] of Object.entries(headers || {})) curlArgs.push('-H', `${k}: ${v}`);
+      if (body !== undefined) curlArgs.push('--data-raw', String(body));
+      curlArgs.push(url);
+      const env = { ...process.env, http_proxy: cleanProxy, https_proxy: cleanProxy, HTTP_PROXY: cleanProxy, HTTPS_PROXY: cleanProxy, all_proxy: cleanProxy, ALL_PROXY: cleanProxy };
+      const { stdout } = await execFileAsync('curl', curlArgs, { encoding: 'utf8', timeout: timeoutMs + 2000, windowsHide: true, env });
+      const raw = String(stdout || ''), nl = raw.lastIndexOf('\n');
+      const status = nl >= 0 ? Number(raw.slice(nl + 1).trim()) : 0;
+      const textBody = nl >= 0 ? raw.slice(0, nl) : raw;
+      let data = {};
+      try { data = JSON.parse(textBody); } catch {}
+      return { ok: status >= 200 && status < 300, status, data };
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+  const resp = await fetch(url, {
+    method, signal: AbortSignal.timeout(timeoutMs), headers,
+    ...(body !== undefined ? { body } : {}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return { ok: resp.ok, status: resp.status, data };
 }
 
 export function getOAuthEndpoints(domain = 'feishu') {
@@ -71,13 +102,15 @@ async function postOAuthToken(config, domainFallback, payload, errPrefix) {
   if (!appId || !appSecret) throw new Error('Feishu appId and appSecret are required.');
   const domain = String(config?.feishu?.domain || domainFallback || 'feishu').trim().toLowerCase() === 'lark' ? 'lark' : 'feishu';
   syncFeishuProxyEnv(config?.feishu?.proxy);
-  const resp = await fetch(`${getOAuthEndpoints(domain).apiBase}/open-apis/authen/v2/oauth/token`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' }, signal: AbortSignal.timeout(15_000),
+  const resp = await fetchJsonWithOptionalProxy(`${getOAuthEndpoints(domain).apiBase}/open-apis/authen/v2/oauth/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ client_id: appId, client_secret: appSecret, ...payload }),
+    proxy: config?.feishu?.proxy,
+    timeoutMs: 15_000,
   });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok && !data?.error && data?.code === undefined) throw new Error(`${errPrefix} HTTP ${resp.status}`);
-  return { data, domain };
+  if (!resp.ok && !resp.data?.error && resp.data?.code === undefined) throw new Error(`${errPrefix} HTTP ${resp.status}`);
+  return { data: resp.data, domain };
 }
 
 export async function exchangeOAuthCode(config, { code, redirectUri = DEFAULT_OAUTH_REDIRECT_URI } = {}) {
@@ -91,8 +124,8 @@ export async function exchangeOAuthCode(config, { code, redirectUri = DEFAULT_OA
 export async function refreshUserAccessToken(config, existingAuth = loadUserAuth()) {
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = (async () => {
-    const [{ withFileLock }, { getConfigDir }] = await Promise.all([import('./io-utils.mjs'), import('./config.mjs')]);
-    return withFileLock(path.join(getConfigDir(), '.user-auth.lock'), async () => {
+    const [{ withFileLockAsync }, { getConfigDir }] = await Promise.all([import('./io-utils.mjs'), import('./config.mjs')]);
+    return withFileLockAsync(path.join(getConfigDir(), '.user-auth.lock'), async () => {
       const diskLatest = loadUserAuth();
       const auth = diskLatest?.accessToken && (!existingAuth?.updatedAt || Number(diskLatest.updatedAt || 0) > Number(existingAuth.updatedAt || 0)) && Number(diskLatest.expiresAt || 0) - Date.now() > 120_000
         ? diskLatest : diskLatest?.accessToken ? diskLatest : existingAuth;
@@ -108,7 +141,7 @@ export async function refreshUserAccessToken(config, existingAuth = loadUserAuth
         if (reloaded?.accessToken && reloaded.updatedAt > Number(auth.updatedAt || 0) && Number(reloaded.expiresAt || 0) - Date.now() > 60_000) return reloaded;
         throw err;
       }
-    });
+    }, { timeoutMs: 20_000, staleMs: 25_000, pollMs: 25 });
   })();
   try { return await refreshInFlight; } finally { refreshInFlight = null; }
 }
@@ -169,8 +202,14 @@ async function callUserApi(config, method, apiPath, { query = null, body = undef
   for (const [k, v] of Object.entries(query || {})) if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const token = await getValidUserAccessToken(config, { forceRefresh: attempt === 1 });
-    const resp = await fetch(url.toString(), { method, signal: AbortSignal.timeout(15_000), headers: { Authorization: `Bearer ${token}`, ...(body !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-    const data = await resp.json().catch(() => ({}));
+    const resp = await fetchJsonWithOptionalProxy(url.toString(), {
+      method,
+      headers: { Authorization: `Bearer ${token}`, ...(body !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      proxy: config?.feishu?.proxy,
+      timeoutMs: 15_000,
+    });
+    const data = resp.data || {};
     if ((resp.status === 401 || TOKEN_EXPIRED_CODES.has(Number(data?.code))) && attempt === 0) continue;
     if (!resp.ok && data?.code === undefined) throw new Error(`Feishu Task API HTTP ${resp.status}`);
     if (typeof data?.code === 'number' && data.code !== 0) throw new Error(`Feishu Task API failed (code=${data.code}): ${data.msg || 'unknown error'}`);

@@ -372,17 +372,25 @@ export function buildControlPanelCard({ chatState, config, isRunning = false, up
       ...(activeRow.length > 0 ? [{ divider: false, rows: [activeRow] }] : []),
       ...(frequentRow.length > 0 ? [{ title: '⭐ 常用操作', divider: true, rows: [frequentRow] }] : []),
       { title: '💬 会话与跨端', divider: true, rows: [[PANEL_CATALOG.new, PANEL_CATALOG.sessions, PANEL_CATALOG.desktop_list, PANEL_CATALOG.handoff]] },
-      { title: '📂 任务与工作区', divider: true, rows: [[PANEL_CATALOG.tasks, PANEL_CATALOG.dirs, PANEL_CATALOG.git], quickDirRow] },
+      { title: '📂 任务与工作区', divider: true, rows: [[PANEL_CATALOG.skills_menu, PANEL_CATALOG.tasks, PANEL_CATALOG.dirs, PANEL_CATALOG.git], quickDirRow] },
       { title: '🛡️ 权限与配置', divider: true, rows: [['mode:auto', 'mode:plan', 'mode_temp_full', 'mode:full'].map((k) => buildDynamicPanelButton(k, modeCtx)), [PANEL_CATALOG.models, PANEL_CATALOG.effort_menu, ipBtn('🛠️ 设置', 'system_menu'), ipBtn('🔄 刷新', 'panel'), ipBtn('❓ 帮助', 'help')]] },
     ],
     footer: '安全提示：按需点「⚡ 30m全权」· 通知/高危审批/重启在「🛠️ 设置」',
   });
 }
 
-export function buildNewSessionCard({ chatState, config, threadRootId = '' } = {}) {
+export function buildNewSessionCard({ chatState, config, threadRootId = '', inplace = false } = {}) {
   const v = getModeAndNotifyView(chatState, config), timeoutInfo = resolveTimeoutDisplay(chatState, config);
+  const ip = inplace ? { inplace: true } : {};
   const lines = [...(threadRootId ? [`- **所属话题**：\`${threadRootId.slice(0, 12)}\`（独立并行会话）`] : []), `- **工作目录**：\`${v.cwd}\``, `- **执行模式**：${v.modeDisplay}`, `- **当前模型**：\`${v.model || 'default (随 CLI 配置)'}\``, `- **推理强度**：\`${v.effort || 'default (随 CLI 配置)'}\``, `- **单轮超时**：\`${timeoutInfo.effectiveLabel}\``, '', '下条消息将以上述配置开启全新上下文。'];
-  return buildCard({ title: '🆕 已开启新对话', template: 'green', markdown: lines.join('\n'), buttonRows: [[btn('📁 切换目录', { cmd: 'dirs' }), btn('🧠 模型', { cmd: 'models' }), btn('🎛️ 强度', { cmd: 'effort_menu' })], [btn('🧩 命令', { cmd: 'skills_menu' }), btn('⚙️ 控制面板', { cmd: 'panel' })]], footer: '目录或模型不对可直接点上方按钮调整，然后发送任务' });
+  return buildCard({
+    title: '🆕 已开启新对话', template: 'green', markdown: lines.join('\n'),
+    buttonRows: [
+      [btn('📁 切换目录', { cmd: 'dirs', ...ip }), btn('🧠 模型', { cmd: 'models', ...ip }), btn('🎛️ 强度', { cmd: 'effort_menu', ...ip })],
+      [btn('🧩 命令', { cmd: 'skills_menu', ...ip }), btn(inplace ? '⬅️ 返回面板' : '⚙️ 控制面板', { cmd: 'panel', ...ip })],
+    ],
+    footer: '目录或模型不对可直接点上方按钮调整，然后发送任务',
+  });
 }
 
 export function buildSystemSettingsCard({ config, chatState = null, isRunning = false, uptimeText = '', pluginVersion = '' } = {}) {
@@ -542,7 +550,7 @@ export function buildOpsCard({ snapshots = [], currentHash = '', runningHash = '
     return buildCard({ title: '⚠️ 确认回滚快照', template: 'orange', markdown: lines.join('\n'), buttonRows: [[ipBtn('⚠️ 确认回滚并重启', 'rollback_exec', { arg: confirmSnapshot.id }, 'danger'), ipBtn('取消', 'ops'), ipBtn('⬅️ 返回面板', 'panel')]], footer: '每次启动自动存档已知可用快照 · 安全重启前自动执行语法与导入预检' });
   }
   const otherSnaps = snapshots.filter((s) => s.hash !== currentHash);
-  const row1 = [ipBtn('♻️ 安全重启', 'safe_restart', {}, hasUnappliedChanges ? 'primary' : 'default'), ipBtn('🧪 代码体检', 'preflight'), ipBtn('📸 保存快照', 'snapshot'), ipBtn('⬅️ 返回面板', 'panel')];
+  const row1 = [ipBtn('♻️ 安全重启', 'safe_restart', {}, hasUnappliedChanges ? 'primary' : 'default'), ipBtn('🧪 代码体检', 'preflight'), ipBtn('📸 保存快照', 'snapshot'), ipBtn('🧹 磁盘瘦身', 'conversations_compact_preview'), ipBtn('⬅️ 返回面板', 'panel')];
   const row2 = [...(otherSnaps[0] ? [ipBtn(`⏪ 回滚上一版 (${otherSnaps[0].shortHash})`, 'rollback_confirm', { arg: otherSnaps[0].id }, 'danger')] : []), ...otherSnaps.slice(1, 4).map((s) => ipBtn(`🕰️ ${formatShortTimestamp(s.createdAt)} (${s.shortHash})`, 'rollback_confirm', { arg: s.id }))];
   return buildCard({ title: '🛡️ 运维与自迭代（重启 / 回滚）', template: checkResult && !checkResult.ok ? 'red' : hasUnappliedChanges ? 'wathet' : 'blue', markdown: lines.join('\n'), buttonRows: row2.length > 0 ? [row1, ...chunkButtons(row2, 2)] : [row1], footer: '每次启动自动存档已知可用快照 · 安全重启前自动执行语法与导入预检' });
 }
@@ -681,8 +689,8 @@ export function buildGitStatusCard({ cwd, gitInfo }) {
 }
 
 export function buildEffortCard(currentEffort = '') {
-  const buttons = [['default', 'default (随 CLI)'], ['low', '⚡ low (极速)'], ['medium', '⚖️ medium (均衡)'], ['high', '🧠 high (深入)'], ['xhigh', '🔥 xhigh (深度)'], ['max', '🚀 max (极限)']].map(([id, label]) => ipBtn(label, 'effort', { arg: id }, (id === 'default' ? !currentEffort : currentEffort === id) ? 'primary' : 'default'));
-  return buildCard({ title: '🎛️ 推理强度设置 (Reasoning Effort)', template: 'blue', markdown: `- **当前强度**：\`${currentEffort || 'default (随 CLI 配置)'}\`\n\n日常简单问答可用 \`low\` / \`medium\` 快速响应；复杂架构改造或定位疑难 bug 可调为 \`high\` / \`xhigh\` / \`max\`。`, buttonRows: [...chunkButtons(buttons, 2), [ipBtn('⬅️ 返回面板', 'panel')]], footer: '也可在聊天发送 /effort <low|medium|high|xhigh|max|default>' });
+  const buttons = [['default', 'default (随 CLI)'], ['none', '💨 none (关闭思考)'], ['low', '⚡ low (极速)'], ['medium', '⚖️ medium (均衡)'], ['high', '🧠 high (深入)'], ['xhigh', '🔥 xhigh (深度)'], ['max', '🚀 max (极限)']].map(([id, label]) => ipBtn(label, 'effort', { arg: id }, (id === 'default' ? !currentEffort : currentEffort === id) ? 'primary' : 'default'));
+  return buildCard({ title: '🎛️ 推理强度设置 (Reasoning Effort)', template: 'blue', markdown: `- **当前强度**：\`${currentEffort || 'default (随 CLI 配置)'}\`\n\n简单查找可用 \`none\` / \`low\` 提速；日常均衡用 \`medium\`；复杂架构改造或定位疑难 bug 可调为 \`high\` / \`xhigh\` / \`max\`。`, buttonRows: [...chunkButtons(buttons, 2), [ipBtn('⬅️ 返回面板', 'panel')]], footer: '也可在聊天发送 /effort <none|low|medium|high|xhigh|max|default>' });
 }
 
 function formatCompactTimeAgo(ms) {

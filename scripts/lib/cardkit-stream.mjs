@@ -152,7 +152,10 @@ export async function createStreamingCardSession(client, {
   const closeStreamingSettings = async (summaryText) => {
     if (!cardId || streamingClosedOnServer) return false;
     try {
-      await client.cardkit.v1.card.settings({ path: { card_id: cardId }, data: { settings: JSON.stringify({ config: { wide_screen_mode: true, streaming_mode: false, update_multi: true, summary: { content: summaryText } } }), sequence: ++sequence, uuid: crypto.randomUUID() } });
+      assertLarkOk(
+        await client.cardkit.v1.card.settings({ path: { card_id: cardId }, data: { settings: JSON.stringify({ config: { wide_screen_mode: true, streaming_mode: false, update_multi: true, summary: { content: summaryText } } }), sequence: ++sequence, uuid: crypto.randomUUID() } }),
+        'cardkit.settings',
+      );
       streamingClosedOnServer = true; return true;
     } catch { return false; }
   };
@@ -183,21 +186,30 @@ export async function createStreamingCardSession(client, {
     longRunFlusher.markDirty();
   };
 
-  const pushElementContent = (elementId, content) => enqueueOp(async () => {
-    if (closed || mode !== 'cardkit' || !cardId || !streamingActive) return;
-    const waitMs = MIN_WRITE_MS - (Date.now() - lastActualWriteAt);
-    if (waitMs > 0) await sleep(waitMs);
-    lastActualWriteAt = Date.now();
-    if (closed || mode !== 'cardkit' || !cardId || !streamingActive) return;
-    try {
-      assertLarkOk(await client.cardkit.v1.cardElement.content({ path: { card_id: cardId, element_id: elementId }, data: { content: content || ' ', sequence: ++sequence, uuid: crypto.randomUUID() } }), `cardElement.content(${elementId})`);
-      streamErrorCount = 0;
-    } catch (err) {
-      streamErrorCount += 1;
-      console.error(`[feishu-remote] cardElement.content(${elementId}) error:`, unwrapLarkError(err, 'cardElement').message);
-      if (streamingActive && streamErrorCount >= 2) switchToLongRunUpdates();
-    }
-  });
+  const pendingElementWrites = { [STATUS_ID]: false, [STREAM_ID]: false };
+  const pushElementContent = (elementId) => {
+    if (pendingElementWrites[elementId]) return Promise.resolve();
+    pendingElementWrites[elementId] = true;
+    return enqueueOp(async () => {
+      pendingElementWrites[elementId] = false;
+      if (closed || mode !== 'cardkit' || !cardId || !streamingActive) return;
+      const waitMs = MIN_WRITE_MS - (Date.now() - lastActualWriteAt);
+      if (waitMs > 0) await sleep(waitMs);
+      lastActualWriteAt = Date.now();
+      if (closed || mode !== 'cardkit' || !cardId || !streamingActive) return;
+      const content = elementId === STREAM_ID
+        ? clampMarkdownTail(currentStream || ' ', 6500)
+        : sanitizeForFeishuMarkdown(currentStatus || ' ');
+      try {
+        assertLarkOk(await client.cardkit.v1.cardElement.content({ path: { card_id: cardId, element_id: elementId }, data: { content: content || ' ', sequence: ++sequence, uuid: crypto.randomUUID() } }), `cardElement.content(${elementId})`);
+        streamErrorCount = 0;
+      } catch (err) {
+        streamErrorCount += 1;
+        console.error(`[feishu-remote] cardElement.content(${elementId}) error:`, unwrapLarkError(err, 'cardElement').message);
+        if (streamingActive && streamErrorCount >= 2) switchToLongRunUpdates();
+      }
+    });
+  };
 
   // Fair alternating scheduler so high-frequency status updates never starve md_stream
   const flushCardKitElements = () => {
@@ -212,10 +224,10 @@ export async function createStreamingCardSession(client, {
     lastScheduledAt = Date.now();
     if (pickStream) {
       streamDirty = false; lastFlushedEl = STREAM_ID;
-      void pushElementContent(STREAM_ID, clampMarkdownTail(currentStream || ' ', 6500));
+      void pushElementContent(STREAM_ID);
     } else {
       statusDirty = false; lastFlushedEl = STATUS_ID;
-      void pushElementContent(STATUS_ID, sanitizeForFeishuMarkdown(currentStatus || ' '));
+      void pushElementContent(STATUS_ID);
     }
     if ((statusDirty || streamDirty) && !elementTimer) {
       elementTimer = setTimeout(() => { elementTimer = null; flushCardKitElements(); }, Math.max(1, MIN_WRITE_MS));
@@ -257,12 +269,21 @@ export async function createStreamingCardSession(client, {
           const finalCard0 = withThread(buildCard({ title: part0Title, template: finalTemplate, markdown: chunks[0], footer: chunks.length === 1 ? finalFooter : '', buttonRows: chunks.length === 1 ? buttonRows : [] }), finalReplyTarget, finalReplyInThread);
           if (!streamingClosedOnServer && await closeStreamingSettings(part0Title)) await sleep(250);
           let updatedOk = false;
-          try {
-            assertLarkOk(await client.cardkit.v1.card.update({ path: { card_id: cardId }, data: { card: { type: 'card_json', data: JSON.stringify(finalCard0) }, sequence: ++sequence, uuid: crypto.randomUUID() } }), 'cardkit.update');
-            updatedOk = true;
-          } catch (err) {
-            console.error('[feishu-remote] cardkit final update failed, falling back to deliverFinalCard:', unwrapLarkError(err, 'cardkit.update').message);
-            await sleep(350);
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const updRes = await client.cardkit.v1.card.update({ path: { card_id: cardId }, data: { card: { type: 'card_json', data: JSON.stringify(finalCard0) }, sequence: ++sequence, uuid: crypto.randomUUID() } });
+              const resCode = Number(updRes?.code);
+              if ((resCode === 230020 || resCode === 429) && attempt === 0) { await sleep(400); continue; }
+              assertLarkOk(updRes, 'cardkit.update');
+              updatedOk = true;
+              break;
+            } catch (err) {
+              const errCode = Number(err?.response?.data?.code ?? err?.code ?? err?.response?.status);
+              if ((errCode === 230020 || errCode === 429) && attempt === 0) { await sleep(400); continue; }
+              console.error('[feishu-remote] cardkit final update failed, falling back to deliverFinalCard:', unwrapLarkError(err, 'cardkit.update').message);
+              await sleep(350);
+              break;
+            }
           }
           if (updatedOk) {
             if (replyMessageId) sentMessageIds.push(replyMessageId);

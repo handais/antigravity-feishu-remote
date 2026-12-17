@@ -1,3 +1,5 @@
+import os from 'node:os';
+import { execAgyCommand } from '../agy-runner.mjs';
 import { updateConfig, updateState, VALID_NOTIFY_MODES } from '../config.mjs';
 import {
   buildCard,
@@ -8,6 +10,7 @@ import {
   buildSystemSettingsCard,
   buildTimeoutCard,
   buildUsageCard,
+  sanitizeForFeishuMarkdown,
 } from '../feishu-api.mjs';
 import { defaultUsageTracker } from '../agy-usage.mjs';
 import { applyPendingAppScopes, queryAppScopes } from '../feishu-docs.mjs';
@@ -38,7 +41,7 @@ import {
 
 export async function handleOpsAction(actionCtx) {
   const { client, startedAt, bootCodeHash, stopWsForRestart, config, chatState, openId, targetChatId, threadRootId, runKey, value, cmd, arg, inplace, isRunning, anyBusy, sendToTarget } = actionCtx;
-  const wrapSlow = (pendingToast, fn) => (typeof actionCtx.runWithinBudget === 'function' ? actionCtx.runWithinBudget(pendingToast, fn) : fn());
+  const wrapSlow = (pendingToast, fn, budgetMs) => (typeof actionCtx.runWithinBudget === 'function' ? actionCtx.runWithinBudget(pendingToast, fn, budgetMs) : fn());
   const mutateChat = (fn) => updateState((latest) => {
     const targetChat = getOrCreateChatState(latest, runKey, config);
     const out = fn(targetChat);
@@ -57,6 +60,7 @@ export async function handleOpsAction(actionCtx) {
     const forceRefresh = /^(refresh|reload|now|force|-f|刷新)$/i.test(arg);
     const tracker = actionCtx.ctx?.usageTracker || defaultUsageTracker;
     const currentModel = chatState.model || config?.agy?.defaultModel || '';
+    const budget = tracker.hasFreshCache() && !forceRefresh ? 1200 : 250;
     return wrapSlow('📊 正在查询账户额度（约 5~15 秒）...', async () => {
       const res = await tracker.getUsage(config, { forceRefresh });
       let toastType = 'success';
@@ -68,7 +72,7 @@ export async function handleOpsAction(actionCtx) {
         inplace, sendToTarget, toastType, inplaceToast: toastMsg, errLabel: 'send usage card',
         card: buildUsageCard({ snapshot: res.snapshot, currentModel, fromCache: res.fromCache, stale: res.stale, error: res.error }),
       });
-    });
+    }, budget);
   }
 
   if (cmd === 'update_check') {
@@ -90,7 +94,7 @@ export async function handleOpsAction(actionCtx) {
         const errMsg = err?.message || String(err);
         return toastCardResponse('error', `检查更新失败：${errMsg}`, inplace ? buildPluginUpdateCard({ updateInfo: null, isRunning: anyBusy(), error: errMsg }) : null);
       }
-    });
+    }, 250);
   }
 
   if (cmd === 'update_exec') {
@@ -141,7 +145,63 @@ export async function handleOpsAction(actionCtx) {
       } catch (err) {
         return toastCardResponse('error', `升级失败：${err?.message || String(err)}`);
       }
-    }));
+    }), 250);
+  }
+
+  if (cmd === 'conversations_compact_preview' || cmd === 'conversations_compact_exec') {
+    const isExec = cmd === 'conversations_compact_exec';
+    if (isExec && anyBusy()) return toastCardResponse('warning', '当前有任务运行或排队中，请等待空闲后再执行磁盘压缩');
+    const runExec = actionCtx.execAgyCommand || actionCtx.ctx?.execAgyCommand || execAgyCommand;
+    const redactHome = (raw) => {
+      const home = os.homedir();
+      return home ? String(raw || '').split(home).join('~') : String(raw || '');
+    };
+    const runInner = async () => {
+      try {
+        const res = await runExec(config, ['conversations', 'compact', isExec ? '--yes' : '--dry-run'], {
+          timeoutMs: isExec ? 60_000 : 25_000,
+          label: `agy conversations compact ${isExec ? '--yes' : '--dry-run'}`,
+        });
+        const rawOut = redactHome(`${res?.stdout || ''}\n${res?.stderr || ''}`).trim();
+        const lines = rawOut.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+        const matchLine = lines.find((l) => /Matched\s+\d+\s+conversation|Compacted\s+\d+|No idle conversations/i.test(l)) || '';
+        const matchedZero = /\bMatched\s+0\b|\bNo\s+(?:idle\s+)?conversations/i.test(rawOut);
+        if (res?.code !== 0) {
+          return toastCardResponse('error', '❌ 会话磁盘瘦身检查失败', buildCard({
+            title: isExec ? '❌ 会话磁盘压缩失败' : '❌ 扫描可压缩会话失败', template: 'red',
+            markdown: `错误信息：\n\`\`\`\n${sanitizeForFeishuMarkdown(rawOut.slice(0, 1200) || `exit ${res?.code ?? -1}`)}\n\`\`\``,
+            buttonRows: [[{ label: '⬅️ 返回运维', type: 'default', value: { cmd: 'ops', inplace: true } }]],
+          }));
+        }
+        const previewBlock = lines.slice(0, 14).join('\n');
+        const buttons = isExec
+          ? [[{ label: '⬅️ 返回运维', type: 'default', value: { cmd: 'ops', inplace: true } }, { label: '⚙️ 返回面板', type: 'default', value: { cmd: 'panel', inplace: true } }]]
+          : [[...(!matchedZero ? [{ label: '✅ 执行磁盘压缩', type: 'primary', value: { cmd: 'conversations_compact_exec', inplace: true } }] : []), { label: '🔄 重新扫描', type: 'default', value: { cmd: 'conversations_compact_preview', inplace: true } }, { label: '⬅️ 返回运维', type: 'default', value: { cmd: 'ops', inplace: true } }]];
+        return respondCardOrSend({
+          inplace, sendToTarget,
+          toastType: isExec ? 'success' : 'info',
+          inplaceToast: isExec ? '✅ 历史会话压缩完成' : (matchLine || '已扫描可压缩会话'),
+          errLabel: 'send conversations compact card',
+          card: buildCard({
+            title: isExec ? '✅ 历史会话磁盘压缩完成' : '🧹 历史会话磁盘瘦身预览',
+            template: isExec ? 'green' : 'blue',
+            markdown: [
+              previewBlock ? `\`\`\`text\n${sanitizeForFeishuMarkdown(previewBlock.slice(0, 1800))}\n\`\`\`` : '_（暂无匹配的闲置可压缩会话）_',
+              isExec ? '\n原始会话已安全保留为备份，确认无误后可在终端通过 `agy conversations compact --delete-backups` 进一步释放空间。' : '',
+            ].filter(Boolean).join('\n'),
+            buttonRows: buttons,
+            footer: '调用 agy conversations compact，不会修改当前运行中会话',
+          }),
+        });
+      } catch (err) {
+        return toastCardResponse('error', `会话磁盘瘦身失败：${err?.message || err}`);
+      }
+    };
+    return wrapSlow(
+      isExec ? '🧹 正在压缩闲置历史会话（保留备份）...' : '🧹 正在扫描可压缩的闲置历史会话...',
+      () => (isExec ? withOpsMutex(() => (anyBusy() ? toastCardResponse('warning', '当前有任务运行或排队中，请等待空闲后再执行磁盘压缩') : runInner())) : runInner()),
+      250,
+    );
   }
 
   if (cmd === 'ops' || cmd === 'backups') {
@@ -267,12 +327,17 @@ export async function handleOpsAction(actionCtx) {
 
   if (cmd === 'rollback_confirm') {
     const target = findRollbackTarget(arg);
-    if (!target) return toastCardResponse('info', '暂无更早的可用快照可回滚', buildCurrentOpsCard({ bootCodeHash, isRunning }));
-    return toastCardResponse('warning', `请确认回滚到 ${target.shortHash}`, buildCurrentOpsCard({ bootCodeHash, isRunning, confirmSnapshot: target }));
+    const busy = anyBusy();
+    if (!target) return toastCardResponse('info', '暂无更早的可用快照可回滚', buildCurrentOpsCard({ bootCodeHash, isRunning: busy }));
+    return toastCardResponse('warning', `请确认回滚到 ${target.shortHash}`, buildCurrentOpsCard({ bootCodeHash, isRunning: busy, confirmSnapshot: target }));
   }
 
   if (cmd === 'git') {
-    return respondCardOrSend({ inplace, sendToTarget, card: buildGitStatusCard({ cwd: chatState.cwd, gitInfo: await collectGitInfoAsync(chatState.cwd) }), inplaceToast: 'Git 仓库状态', sendToast: '已查询 Git 状态', errLabel: 'send git card' });
+    return wrapSlow('🌿 正在查询 Git 仓库状态...', async () => respondCardOrSend({
+      inplace, sendToTarget,
+      card: buildGitStatusCard({ cwd: chatState.cwd, gitInfo: await collectGitInfoAsync(chatState.cwd) }),
+      inplaceToast: 'Git 仓库状态', sendToast: '已查询 Git 状态', errLabel: 'send git card',
+    }));
   }
 
   if (cmd === 'scopes') {

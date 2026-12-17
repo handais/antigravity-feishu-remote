@@ -308,8 +308,11 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     // Quick, mode, effort, dirs
     await handleCardAction(ctx, makeEvent({ cmd: 'mode_temp_full', arg: '20', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.equal(loadState().chats.oc_ops_1.mode, 'full');
+    const releasedKeys = [];
+    ctx.runner.releasePersistentSession = (key) => { releasedKeys.push(key); };
     await handleCardAction(ctx, makeEvent({ cmd: 'effort', arg: 'high', inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.equal(loadState().chats.oc_ops_1.effort, 'high');
+    assert.equal(releasedKeys.includes('oc_ops_1'), true);
     const dirsRes = await handleCardAction(ctx, makeEvent({ cmd: 'dirs', showHidden: true, inplace: true }, 'ou_test_owner', 'oc_ops_1'));
     assert.equal(dirsRes.toast.type, 'info');
 
@@ -1576,5 +1579,45 @@ describe('card-actions & bot-menu across all 5 action submodules', () => {
     assert.equal(enqueuedPrompts.length, 1);
     assert.ok(enqueuedPrompts[0].text.includes('仅从 Antigravity 移除'));
     assert.equal(loadState().chats.oc_desk_ask?.originDesktopSession?.id, 'desk-ask-sess');
+
+    // conversations_compact_preview & conversations_compact_exec in /ops
+    const execCalls = [];
+    const opsCtx = createBridgeContext({
+      client: createMockFeishuClient().client,
+      execAgyCommand: async (_cfg, args) => {
+        execCalls.push(args);
+        return {
+          code: 0,
+          stdout: args.includes('--dry-run')
+            ? 'Matched 2 conversation(s) to compact (42.0 MB on disk):\n  conv-1  21.0 MB  Test\n'
+            : 'Compacted 2 conversation(s).\n',
+          stderr: '',
+        };
+      },
+    });
+    const opsCardRes = await handleCardAction(opsCtx, {
+      operator: { open_id: 'ou_test_owner' },
+      context: { open_chat_id: 'oc_ops_c', open_message_id: 'om_ops_c' },
+      action: { value: { cmd: 'ops', inplace: true } },
+    });
+    for (const el of opsCardRes.card.data.body.elements) {
+      if (el.tag === 'column_set') assert.ok(el.columns.length <= 5);
+    }
+
+    const previewRes = await handleCardAction(opsCtx, {
+      operator: { open_id: 'ou_test_owner' },
+      context: { open_chat_id: 'oc_ops_c', open_message_id: 'om_ops_c' },
+      action: { value: { cmd: 'conversations_compact_preview', inplace: true } },
+    });
+    assert.deepEqual(execCalls[0], ['conversations', 'compact', '--dry-run']);
+    assert.ok(JSON.stringify(previewRes).includes('conversations_compact_exec'));
+
+    const execRes = await handleCardAction(opsCtx, {
+      operator: { open_id: 'ou_test_owner' },
+      context: { open_chat_id: 'oc_ops_c', open_message_id: 'om_ops_c' },
+      action: { value: { cmd: 'conversations_compact_exec', inplace: true } },
+    });
+    assert.deepEqual(execCalls[1], ['conversations', 'compact', '--yes']);
+    assert.equal(execRes.toast?.type, 'success');
   });
 });

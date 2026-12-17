@@ -79,3 +79,17 @@ test('Privacy & Credential Guard: repo contains no personal home paths, real IDs
 
   assert.deepEqual(findings, [], `Privacy/credential leaks detected:\n${findings.join('\n')}`);
 });
+
+test('MCP Tool Name Budget Guard: mcp_<plugin>_<server>_<tool> <= 64 chars', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
+  const mcpCfg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'mcp_config.json'), 'utf8'));
+  const mcpSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'mcp-server.mjs'), 'utf8');
+  const toolNames = [...mcpSrc.matchAll(/\{\s*name:\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
+  assert.ok(toolNames.length >= 12, `Expected >= 12 MCP tools, found ${toolNames.length}`);
+  for (const serverName of Object.keys(mcpCfg.mcpServers || {})) {
+    for (const toolName of toolNames) {
+      const fullName = `mcp_${manifest.name}_${serverName}_${toolName}`;
+      assert.ok(fullName.length <= 64, `MCP tool identifier exceeds 64 chars (${fullName.length}): ${fullName}`);
+    }
+  }
+});

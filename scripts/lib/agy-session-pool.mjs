@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { buildAgyStreamInputLine, createStreamTurnAccumulator, isSafeCliConversationId, killChildTree, parseAgyStreamLine, runAgyTurn, scheduleSigkill, spawnAgyStreamProcess } from './agy-runner.mjs';
+import { buildAgyStreamInputLine, createStreamTurnAccumulator, isSafeCliConversationId, killChildTree, normalizeAddDirs, parseAgyStreamLine, runAgyTurn, scheduleSigkill, serializeSettingsArg, spawnAgyStreamProcess } from './agy-runner.mjs';
 import { getGeminiRoot } from './desktop-sessions.mjs';
 
 export const ASYNC_ORCHESTRATION_TOOLS = new Set(['invoke_subagent', 'send_message', 'manage_subagents', 'swarm', 'schedule', 'manage_task', 'run_workflow']);
 export const isAsyncWorkflowPrompt = (text = '') => /^\/(?:teamwork|swarm|schedule)(?:\s|$)/i.test(String(text || '').trim().replace(/^\[agy\]\s*/i, ''));
 const isChildAlive = (child) => Boolean(child && child.exitCode === null && child.signalCode === null && !child.killed);
-const signatureMatches = (a, b) => a?.cwd === b?.cwd && a?.mode === b?.mode && a?.model === b?.model && a?.effort === b?.effort && a?.agyBin === b?.agyBin && a?.proxy === b?.proxy && a?.openId === b?.openId;
+const signatureMatches = (a, b) => a?.cwd === b?.cwd && a?.mode === b?.mode && a?.model === b?.model && a?.effort === b?.effort && a?.addDirsKey === b?.addDirsKey && a?.settingsKey === b?.settingsKey && a?.agyBin === b?.agyBin && a?.proxy === b?.proxy && a?.openId === b?.openId;
 const clearTimer = (entry, key) => { if (entry?.[key]) { clearTimeout(entry[key]); entry[key] = null; } };
 
 function defaultIsTranscriptRecentlyActive(conversationId, graceMs) {
@@ -29,6 +29,7 @@ const buildPoolResult = (acc, fallbackConvId, stderr, { status, finishedReason =
 export function createAgySessionPool({ maxSessions = 4, idleTtlMs = 30 * 60 * 1000, asyncTurnWatchdogMs = 15 * 60 * 1000, transcriptGraceMs = 3 * 60 * 1000, isTranscriptRecentlyActive = null, onAsyncEvent = null } = {}) {
   const sessions = new Map();
   let asyncHandler = typeof onAsyncEvent === 'function' ? onAsyncEvent : null;
+  let asyncTurnSeq = 0;
 
   const terminateEntryProcess = (entry, { immediate = false } = {}) => {
     if (!entry) return;
@@ -43,8 +44,9 @@ export function createAgySessionPool({ maxSessions = 4, idleTtlMs = 30 * 60 * 10
     entry.child.once('close', () => { if (termTimer) clearTimeout(termTimer); clearTimeout(killTimer); });
   };
 
-  const release = (runKey, { immediate = false } = {}) => {
+  const release = (runKey, { immediate = false, force = false } = {}) => {
     const entry = sessions.get(runKey); if (!entry) return false;
+    if (entry.busy && !force) { entry.releaseWhenIdle = true; return false; }
     sessions.delete(runKey); terminateEntryProcess(entry, { immediate }); return true;
   };
   const armIdleTimer = (entry) => {
@@ -59,17 +61,17 @@ export function createAgySessionPool({ maxSessions = 4, idleTtlMs = 30 * 60 * 10
     if (oldest) release(oldest.key);
   };
 
-  const spawnEntry = ({ runKey, cwd, conversationId, mode, model, effort, signature, config, bridgeMeta, meta }) => {
-    const { child, useDetached } = spawnAgyStreamProcess({ cwd, conversationId, mode, model, effort, timeoutSeconds: 0, config, bridgeMeta });
+  const spawnEntry = ({ runKey, cwd, conversationId, mode, model, effort, addDirs, settings, signature, config, bridgeMeta, meta }) => {
+    const { child, useDetached } = spawnAgyStreamProcess({ cwd, conversationId, mode, model, effort, addDirs, settings, timeoutSeconds: 0, config, bridgeMeta });
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const entry = { key: runKey, child, rl, useDetached, signature, conversationId: conversationId || '', busy: false, activeTurn: null, asyncTurn: null, meta: meta || {}, stderr: '', idleTimer: null, asyncWatchdogTimer: null, createdAt: Date.now(), lastActiveAt: Date.now() };
+    const entry = { key: runKey, child, rl, useDetached, signature, conversationId: conversationId || '', busy: false, releaseWhenIdle: false, activeTurn: null, asyncTurn: null, meta: meta || {}, stderr: '', idleTimer: null, asyncWatchdogTimer: null, createdAt: Date.now(), lastActiveAt: Date.now() };
     const emitAsync = (payload) => { if (asyncHandler) try { Promise.resolve(asyncHandler(payload)).catch((e) => console.error('[feishu-remote] async session event handler error:', e)); } catch (e) { console.error('[feishu-remote] async session event handler sync error:', e); } };
     const finishAsyncTurn = (status, extra = {}) => {
       clearTimer(entry, 'asyncWatchdogTimer');
       const finished = entry.asyncTurn; entry.asyncTurn = null;
       const stderrCopy = extra.stderr ?? entry.stderr;
       if (extra.stderr === undefined) entry.stderr = '';
-      emitAsync({ type: 'result', runKey: entry.key, entry, ...(extra.evt ? { evt: extra.evt } : {}), result: buildPoolResult(finished, entry.conversationId, stderrCopy, { status, durationSeconds: (Date.now() - finished.startedAt) / 1000, ...extra }) });
+      emitAsync({ type: 'result', runKey: entry.key, entry, turnId: finished?.turnId || 0, ...(extra.evt ? { evt: extra.evt } : {}), result: buildPoolResult(finished, entry.conversationId, stderrCopy, { status, durationSeconds: (Date.now() - finished.startedAt) / 1000, ...extra }) });
     };
     const armAsyncWatchdog = () => {
       clearTimer(entry, 'asyncWatchdogTimer');
@@ -100,17 +102,17 @@ export function createAgySessionPool({ maxSessions = 4, idleTtlMs = 30 * 60 * 10
         try { turn.onEvent?.(evt); } catch {}
         if (evt.kind === 'result') {
           const status = turn.aborted ? 'ABORTED' : evt.status || 'SUCCESS', isErr = status !== 'SUCCESS';
-          const payload = buildPoolResult(turn.acc, entry.conversationId, entry.stderr, { status, finishedReason: evt.finishedReason || '', error: evt.error || '', durationSeconds: evt.durationSeconds ?? null, usage: evt.usage || null, exitCode: isErr ? 1 : 0, aborted: Boolean(turn.aborted), persistent: !isErr && !turn.aborted });
+          const payload = buildPoolResult(turn.acc, entry.conversationId, entry.stderr, { status, finishedReason: evt.finishedReason || '', error: evt.error || '', durationSeconds: evt.durationSeconds ?? null, usage: evt.usage || null, exitCode: isErr ? 1 : 0, aborted: Boolean(turn.aborted), persistent: !isErr && !turn.aborted && !entry.releaseWhenIdle });
           entry.stderr = ''; turn.settle(payload);
-          if (isErr || turn.aborted) release(entry.key); else armIdleTimer(entry);
+          if (isErr || turn.aborted || entry.releaseWhenIdle) release(entry.key, { force: true }); else armIdleTimer(entry);
         }
         return;
       }
       if (evt.kind === 'init') { if (evt.conversationId) entry.conversationId = evt.conversationId; return; }
       if (evt.kind === 'other' || evt.kind === 'non_json') return;
-      if (!entry.asyncTurn) { entry.asyncTurn = createStreamTurnAccumulator(entry.conversationId); emitAsync({ type: 'start', runKey: entry.key, entry, evt }); }
+      if (!entry.asyncTurn) { entry.asyncTurn = createStreamTurnAccumulator(entry.conversationId); entry.asyncTurn.turnId = ++asyncTurnSeq; emitAsync({ type: 'start', runKey: entry.key, entry, turnId: entry.asyncTurn.turnId, evt }); }
       armIdleTimer(entry); armAsyncWatchdog(); entry.asyncTurn.ingest(evt);
-      if (evt.kind !== 'result') { emitAsync({ type: 'event', runKey: entry.key, entry, evt }); return; }
+      if (evt.kind !== 'result') { emitAsync({ type: 'event', runKey: entry.key, entry, turnId: entry.asyncTurn.turnId, evt }); return; }
       if (evt.conversationId) entry.conversationId = evt.conversationId;
       finishAsyncTurn(evt.status || 'SUCCESS', { evt, finishedReason: evt.finishedReason || '', error: evt.error || '', usage: evt.usage || null, exitCode: evt.status && evt.status !== 'SUCCESS' ? 1 : 0, persistent: true });
     });
@@ -128,19 +130,25 @@ export function createAgySessionPool({ maxSessions = 4, idleTtlMs = 30 * 60 * 10
     return entry;
   };
 
-  const runTurn = ({ runKey, prompt, cwd, conversationId = '', mode = 'auto', model = '', effort = '', timeoutSeconds = null, config, bridgeMeta = {}, meta = {}, onEvent, signal }) => {
-    const signature = { cwd: cwd || config?.agy?.defaultCwd || process.cwd(), mode: mode || 'auto', model: model || '', effort: effort || '', agyBin: config?.agy?.bin || '', proxy: config?.agy?.proxy || '', openId: bridgeMeta?.openId || '' };
+  const runTurn = ({ runKey, prompt, cwd, conversationId = '', mode = 'auto', model = '', effort = '', addDirs = [], settings = null, timeoutSeconds = null, config, bridgeMeta = {}, meta = {}, onEvent, signal }) => {
+    const cleanAddDirs = normalizeAddDirs(addDirs);
+    const cleanSettings = serializeSettingsArg(settings);
+    const signature = { cwd: cwd || config?.agy?.defaultCwd || process.cwd(), mode: mode || 'auto', model: model || '', effort: effort || '', addDirsKey: cleanAddDirs.join('\0'), settingsKey: cleanSettings, agyBin: config?.agy?.bin || '', proxy: config?.agy?.proxy || '', openId: bridgeMeta?.openId || '' };
     const cap = Math.max(1, Number(maxSessions) || 4);
     let entry = sessions.get(runKey);
-    const canReuse = Boolean(entry && isChildAlive(entry.child) && !entry.busy && !entry.asyncTurn && signatureMatches(entry.signature, signature) && (!conversationId ? !entry.conversationId : (!entry.conversationId || entry.conversationId === conversationId)));
+    if (entry?.asyncTurn) {
+      const oneShotCfg = timeoutSeconds !== null && timeoutSeconds !== undefined ? { ...config, agy: { ...(config?.agy || {}), timeoutSeconds } } : config;
+      return runAgyTurn({ prompt, cwd: signature.cwd, conversationId, mode: signature.mode, model: signature.model, effort: signature.effort, addDirs: cleanAddDirs, settings: cleanSettings, config: oneShotCfg, bridgeMeta, onEvent, signal }).then((res) => ({ ...res, persistent: false }));
+    }
+    const canReuse = Boolean(entry && isChildAlive(entry.child) && !entry.busy && !entry.releaseWhenIdle && !entry.asyncTurn && signatureMatches(entry.signature, signature) && (!conversationId ? !entry.conversationId : (!entry.conversationId || entry.conversationId === conversationId)));
     if (!canReuse) {
-      if (entry && !entry.asyncTurn) release(runKey);
+      if (entry && !entry.asyncTurn) release(runKey, { force: true });
       if (sessions.size >= cap) evictOldestIdle();
       if (sessions.size >= cap) {
         const oneShotCfg = timeoutSeconds !== null && timeoutSeconds !== undefined ? { ...config, agy: { ...(config?.agy || {}), timeoutSeconds } } : config;
-        return runAgyTurn({ prompt, cwd: signature.cwd, conversationId, mode: signature.mode, model: signature.model, effort: signature.effort, config: oneShotCfg, bridgeMeta, onEvent, signal }).then((res) => ({ ...res, persistent: false }));
+        return runAgyTurn({ prompt, cwd: signature.cwd, conversationId, mode: signature.mode, model: signature.model, effort: signature.effort, addDirs: cleanAddDirs, settings: cleanSettings, config: oneShotCfg, bridgeMeta, onEvent, signal }).then((res) => ({ ...res, persistent: false }));
       }
-      entry = spawnEntry({ runKey, cwd: signature.cwd, conversationId, mode: signature.mode, model: signature.model, effort: signature.effort, signature, config, bridgeMeta, meta });
+      entry = spawnEntry({ runKey, cwd: signature.cwd, conversationId, mode: signature.mode, model: signature.model, effort: signature.effort, addDirs: cleanAddDirs, settings: cleanSettings, signature, config, bridgeMeta, meta });
     } else entry.meta = { ...entry.meta, ...meta };
 
     clearTimer(entry, 'idleTimer'); entry.busy = true; entry.lastActiveAt = Date.now();
@@ -153,15 +161,15 @@ export function createAgySessionPool({ maxSessions = 4, idleTtlMs = 30 * 60 * 10
       if (normTimeout > 0) { turnTimeoutTimer = setTimeout(() => { if (entry.activeTurn) { entry.activeTurn.timedOut = true; terminateActive(); } }, normTimeout * 1000); turnTimeoutTimer.unref?.(); }
       const acc = createStreamTurnAccumulator(conversationId || entry.conversationId || '');
       entry.activeTurn = { startedAt: acc.startedAt, acc, aborted: false, timedOut: false, timeoutSeconds: normTimeout, onEvent, settle: (r) => done(resolve, r), reject: (e) => done(reject, e) };
-      if (signal?.aborted) { entry.activeTurn.aborted = true; terminateActive(); entry.activeTurn.settle(buildPoolResult(acc, entry.conversationId, entry.stderr, { status: 'ABORTED', exitCode: -1, aborted: true })); release(runKey, { immediate: true }); return; }
+      if (signal?.aborted) { entry.activeTurn.aborted = true; terminateActive(); entry.activeTurn.settle(buildPoolResult(acc, entry.conversationId, entry.stderr, { status: 'ABORTED', exitCode: -1, aborted: true })); release(runKey, { immediate: true, force: true }); return; }
       signal?.addEventListener('abort', handleAbort, { once: true });
-      try { entry.child.stdin.write(buildAgyStreamInputLine(prompt)); } catch (err) { release(runKey); entry.activeTurn.reject(err); }
+      try { entry.child.stdin.write(buildAgyStreamInputLine(prompt)); } catch (err) { release(runKey, { force: true }); entry.activeTurn.reject(err); }
     });
   };
 
   return {
     runTurn, release,
-    disposeAll: ({ immediate = true } = {}) => { for (const k of [...sessions.keys()]) release(k, { immediate }); },
+    disposeAll: ({ immediate = true } = {}) => { for (const k of [...sessions.keys()]) release(k, { immediate, force: true }); },
     has: (runKey) => Boolean(sessions.get(runKey) && isChildAlive(sessions.get(runKey).child)),
     isAsyncActive: (runKey) => Boolean(sessions.get(runKey)?.asyncTurn),
     size: () => sessions.size,

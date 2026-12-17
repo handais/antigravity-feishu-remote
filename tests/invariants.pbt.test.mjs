@@ -7,9 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { forall, forallAsync, gen } from './pbt-harness.mjs';
 import { createFakeAgyBin, createMockFeishuClient, createTestEnv, seedDefaultTestConfig, seedFakeGeminiStores } from './helpers.mjs';
-import { isSafeCliConversationId, isSlashCommandPrintPrompt, isValidModelName } from '../scripts/lib/agy-runner.mjs';
+import { buildAgyArgs, buildChildEnv, isSafeCliConversationId, isSlashCommandPrintPrompt, isValidModelName, VALID_EFFORTS } from '../scripts/lib/agy-runner.mjs';
 import { createAgySessionPool } from '../scripts/lib/agy-session-pool.mjs';
-import { createUsageTracker } from '../scripts/lib/agy-usage.mjs';
+import { createUsageTracker, resolveUsageGroupForModel } from '../scripts/lib/agy-usage.mjs';
 import { createAskRequest, toggleAskSelection, tryWriteAskDecisionExclusive } from '../scripts/lib/ask-question-bridge.mjs';
 import { collectTurnDiff, togglePinFavoriteDir } from '../scripts/lib/bridge-helpers.mjs';
 import { runWithinCallbackBudget } from '../scripts/lib/card-actions.mjs';
@@ -19,7 +19,7 @@ import { readTranscriptCommandTelemetry } from '../scripts/lib/command-boards.mj
 import { getConfigPath, getPluginRoot, getStatePath, saveUserAuth, updateConfig, updateState } from '../scripts/lib/config.mjs';
 import { getDesktopSessionMeta, listDesktopSessions } from '../scripts/lib/desktop-sessions.mjs';
 import { sendLocalMedia } from '../scripts/lib/feishu-api.mjs';
-import { buildButtonRowElement, buildCard, buildSectionedCard, canonicalizeDirPath } from '../scripts/lib/feishu-cards.mjs';
+import { buildButtonRowElement, buildCard, buildEffortCard, buildSectionedCard, canonicalizeDirPath } from '../scripts/lib/feishu-cards.mjs';
 import { extractFeishuDocLinks } from '../scripts/lib/feishu-docs.mjs';
 import { createFeishuTask, refreshUserAccessToken } from '../scripts/lib/feishu-tasks.mjs';
 import { withFileLock } from '../scripts/lib/io-utils.mjs';
@@ -28,7 +28,7 @@ import { buildCliResumeCommand } from '../scripts/lib/mobile-handoff.mjs';
 import { filterSensitiveGitDiff, isSensitiveFilePath } from '../scripts/lib/security.mjs';
 import { createBackupSnapshot, listBackupSnapshots } from '../scripts/lib/self-ops.mjs';
 import { createTaskRunner } from '../scripts/lib/task-runner.mjs';
-import { resolveTarget } from '../scripts/mcp-server.mjs';
+import { resolveTarget, TOOLS } from '../scripts/mcp-server.mjs';
 
 test('Persistence & Locking Invariants (INV-PERSIST-1..5)', async () => {
   const env = createTestEnv('feishu-inv-persist-');
@@ -386,6 +386,86 @@ test('Concurrency, Card, Routing & Usage Invariants (INV-CONC-1..5, INV-CARD-1..
     const staleExpired = await tracker.getUsage(cfgRoute, { forceRefresh: true });
     assert.equal(staleExpired.snapshot, null);
     assert.equal(staleExpired.stale, false);
+
+    // Antigravity 1.5.27+ adaptations: --effort none, --add-dir dedup, --settings JSON, and 1.5.27 model quota routing
+    assert.equal(VALID_EFFORTS.includes('none'), true);
+    const agyArgs = buildAgyArgs({
+      prompt: 'hi',
+      effort: 'none',
+      addDirs: ['/tmp/dir-a', '/tmp/dir-b', '/tmp/dir-a'],
+      settings: { compactThreshold: 0.7 },
+    });
+    assert.deepEqual(agyArgs.slice(agyArgs.indexOf('--effort'), agyArgs.indexOf('--effort') + 2), ['--effort', 'none']);
+    assert.equal(agyArgs.filter((a) => a === '--add-dir').length, 2);
+    assert.equal(agyArgs[agyArgs.indexOf('--settings') + 1], '{"compactThreshold":0.7}');
+
+    const effortNoneCard = buildEffortCard('none');
+    const noneBtn = effortNoneCard.body.elements.filter((el) => el.tag === 'column_set').flatMap((cs) => cs.columns.map((c) => c.elements[0])).find((b) => b.behaviors?.[0]?.value?.arg === 'none');
+    assert.equal(noneBtn?.type, 'primary');
+
+    const usageSnap = {
+      groups: [
+        { key: 'gemini', name: 'Gemini Quota', description: '', buckets: [] },
+        { key: '3p', name: 'Claude / GPT', description: '', buckets: [] },
+      ],
+    };
+    for (const gemModel of ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high', 'gemini-pro-orchestrator-neon', 'gemini-4-carbon-medium']) {
+      assert.equal(resolveUsageGroupForModel(usageSnap, gemModel)?.key, 'gemini');
+    }
+    for (const tpModel of ['claude-opus-5-5-high', 'claude-sonnet-5-5-medium']) {
+      assert.equal(resolveUsageGroupForModel(usageSnap, tpModel)?.key, '3p');
+    }
+
+    // Antigravity 1.5.27+ adaptations: GEMINI_API_KEY env passthrough, invoke_subagent Subagents array, plugin.json metadata & eager MCP tools
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    try {
+      process.env.GEMINI_API_KEY = 'test-gemini-key-placeholder';
+      const childEnv = buildChildEnv(cfgRoute, '', {});
+      assert.equal(childEnv.GEMINI_API_KEY, 'test-gemini-key-placeholder');
+    } finally {
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+
+    const cidSub = '22222222-3333-4444-5555-666666666666';
+    const subagentTranscript = path.join(env.geminiDir, 'antigravity-cli', 'brain', cidSub, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(subagentTranscript), { recursive: true });
+    fs.writeFileSync(subagentTranscript, `${JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      tool_calls: [{
+        name: 'invoke_subagent',
+        args: {
+          Subagents: [
+            { Role: 'Code Reviewer', TypeName: 'research', Model: 'flash', Prompt: 'Audit auth boundary' },
+            { Role: 'Test Runner', TypeName: 'self', Model: 'inherit', Prompt: 'Run regression suite' },
+          ],
+        },
+      }],
+    })}\n`, 'utf8');
+    const subTel = readTranscriptCommandTelemetry(cidSub);
+    assert.equal(subTel.transcriptWorkers.length, 2);
+    assert.deepEqual(
+      subTel.transcriptWorkers.map((w) => ({ name: w.name, model: w.model, source: w.source })),
+      [
+        { name: 'Code Reviewer', model: 'flash', source: 'subagent' },
+        { name: 'Test Runner', model: '', source: 'subagent' },
+      ],
+    );
+
+    const pluginManifest = JSON.parse(fs.readFileSync(path.join(getPluginRoot(), 'plugin.json'), 'utf8'));
+    assert.equal(pluginManifest.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
+    assert.equal(pluginManifest.license, 'MIT');
+    assert.ok(Array.isArray(pluginManifest.keywords) && pluginManifest.keywords.length > 0);
+
+    const mcpCfg = JSON.parse(fs.readFileSync(path.join(getPluginRoot(), 'mcp_config.json'), 'utf8'));
+    const toolNames = new Set(TOOLS.map((t) => t.name));
+    const eagerTools = Object.keys(mcpCfg.mcpServers?.tools?.tools || {});
+    assert.ok(eagerTools.length >= 2);
+    for (const toolName of eagerTools) {
+      assert.equal(toolNames.has(toolName), true, `eager tool ${toolName} must exist in mcp-server TOOLS`);
+      assert.ok(`mcp_feishu-remote_tools_${toolName}`.length <= 64);
+    }
   } finally {
     env.cleanup();
   }

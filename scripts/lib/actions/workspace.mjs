@@ -150,17 +150,11 @@ export async function handleWorkspaceAndSessionAction(actionCtx) {
     runner?.releasePersistentSession?.(runKey);
     updateState((latest) => {
       const targetChat = getOrCreateChatState(latest, runKey, config);
-      targetChat.conversationId = '';
-      targetChat.persistentSession = false;
-      targetChat.pendingHandoff = null;
-      targetChat.pendingCommand = null;
-      targetChat.originDesktopSession = null;
-      targetChat.lastTurnArtifacts = null;
-      targetChat.topicClosed = false;
+      resetChatToNewSession(targetChat);
       Object.assign(chatState, targetChat);
     });
     if (inplace) {
-      return toastCardResponse('success', '✅ 已开启新对话', renderPanel());
+      return toastCardResponse('success', '✅ 已开启新对话', buildNewSessionCard({ chatState, config, threadRootId, inplace: true }));
     }
     void sendToTarget(buildNewSessionCard({ chatState, config, threadRootId })).catch((err) => {
       console.error('[feishu-remote] send new session card error:', err?.message || err);
@@ -213,6 +207,7 @@ export async function handleWorkspaceAndSessionAction(actionCtx) {
   if (cmd === 'effort') {
     const normalized = arg.trim().toLowerCase();
     if (normalized && normalized !== 'default' && !VALID_EFFORTS.includes(normalized)) return toastCardResponse('error', `无效推理强度：${arg}`);
+    runner?.releasePersistentSession?.(runKey);
     mutateChat((c) => { c.effort = normalized === 'default' || !normalized ? '' : normalized; });
     return toastCardResponse('success', `已切换推理强度为 ${chatState.effort || 'default'}`, inplace ? renderPanel() : null);
   }

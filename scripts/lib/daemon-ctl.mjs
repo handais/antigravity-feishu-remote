@@ -59,6 +59,12 @@ function ensurePrivateLogFiles(...logPaths) {
 }
 
 export function startDaemon() {
+  if (process.env.FEISHU_REMOTE_BRIDGE_CHILD === '1') {
+    const existing = getDaemonStatus();
+    if (existing.running && existing.pid) {
+      throw new Error('Refused to start/restart the Feishu bridge daemon from inside a bridge-spawned child session while it is already running.');
+    }
+  }
   const config = loadConfig();
   if (!config.feishu.appId || !config.feishu.appSecret) throw new Error('Feishu appId and appSecret are not configured. Run `setup` first.');
   ensureConfigDir();

@@ -132,8 +132,8 @@ export async function deliverFinalCard(
         continue;
       } catch { /* fallback to sending a new card */ }
     }
-    const msgId = replyInThread && replyTargetMessageId
-      ? await replyCard(client, { messageId: replyTargetMessageId, card, replyInThread: true })
+    const msgId = replyTargetMessageId
+      ? await replyCard(client, { messageId: replyTargetMessageId, card, replyInThread })
       : targetId ? await sendCard(client, { receiveId: targetId, receiveIdType: targetType, card }) : '';
     if (msgId) sentIds.push(msgId);
   }
@@ -171,7 +171,7 @@ async function sendUploadedMedia(client, { kind, receiveId, receiveIdType = 'ope
   let messageId;
   try {
     messageId = await sendMsg(client, isImg ? 'sendImage' : 'sendFile', {
-      messageId: replyInThread && replyToMessageId ? replyToMessageId : '',
+      messageId: replyToMessageId || '',
       receiveId,
       receiveIdType,
       msgType: kind,

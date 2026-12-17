@@ -367,8 +367,8 @@ export function consumePendingRestartNotice() {
 }
 
 export function scheduleDaemonSelfRestart({ delayMs = 700, onBeforeExit } = {}) {
-  return setTimeout(() => {
-    try { onBeforeExit?.(); } catch (err) { console.error('[feishu-remote] onBeforeExit error:', err?.message || err); }
+  return setTimeout(async () => {
+    try { await onBeforeExit?.(); } catch (err) { console.error('[feishu-remote] onBeforeExit error:', err?.message || err); }
     let status = { manager: 'unknown', running: false, pid: null };
     try { status = getDaemonStatus(); } catch {}
     if ((status.manager === 'launchd' || status.manager === 'systemd') && status.running && status.pid === process.pid) {
