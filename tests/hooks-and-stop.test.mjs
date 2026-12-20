@@ -481,6 +481,7 @@ describe('Stop hook & PreToolUse hook subprocess contracts', () => {
       child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
       child.on('error', reject);
       child.on('close', (code) => resolve({ code, stdout, stderr }));
+      child.stdin.on('error', () => {});
       if (stdinData) child.stdin.write(stdinData);
       child.stdin.end();
     });
