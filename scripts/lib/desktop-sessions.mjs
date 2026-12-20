@@ -32,13 +32,15 @@ export function getDbStamp(dbPath) {
 
 export function getPooledDb(dbPath, busyTimeoutMs = 1000, knownStamp = '') {
   const stamp = knownStamp || getDbStamp(dbPath); if (!stamp) return null;
-  if (process.platform === 'win32') { const db = new DatabaseSync(dbPath, { readOnly: true }); db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`); return { db, stamp, ephemeral: true }; }
-  const existing = DB_POOL.get(dbPath); if (existing && existing.stamp === stamp) return existing;
-  if (existing) { try { existing.db.close(); } catch {} DB_POOL.delete(dbPath); }
+  const ephemeral = process.platform === 'win32';
+  if (!ephemeral) {
+    const existing = DB_POOL.get(dbPath); if (existing && existing.stamp === stamp) return existing;
+    if (existing) { try { existing.db.close(); } catch {} DB_POOL.delete(dbPath); }
+  }
   const db = new DatabaseSync(dbPath, { readOnly: true }); db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
   const prep = (sql) => { try { return db.prepare(sql); } catch { return null; } };
   const entry = {
-    db, stamp, ephemeral: false,
+    db, stamp, ephemeral,
     exactStmt: prep(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`),
     prefixStmt: prep(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE conversation_id LIKE ? ESCAPE '\\' ORDER BY last_modified_time DESC LIMIT 1`),
     listAllStmt: prep(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE COALESCE(nesting_depth, 0) = 0 ORDER BY last_modified_time DESC LIMIT ?`),
@@ -46,6 +48,7 @@ export function getPooledDb(dbPath, busyTimeoutMs = 1000, knownStamp = '') {
     ftsStmt: prep(`SELECT ${SUMMARY_COLS} FROM conversation_summaries WHERE COALESCE(nesting_depth, 0) = 0 AND conversation_id IN (SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?) ORDER BY last_modified_time DESC LIMIT 200`),
     depthStmt: prep('SELECT COALESCE(nesting_depth, 0) AS depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1'),
   };
+  if (ephemeral) return entry;
   if (DB_POOL.size >= 16) { const k = DB_POOL.keys().next().value; try { DB_POOL.get(k)?.db?.close(); } catch {} DB_POOL.delete(k); }
   DB_POOL.set(dbPath, entry); return entry;
 }

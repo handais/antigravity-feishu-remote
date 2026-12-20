@@ -161,12 +161,13 @@ describe('ACP high-performance hybrid engine & official alignments', () => {
     seedDefaultTestConfig(env.workDir, { agy: { engine: 'acp', warmSessionPool: true } });
   });
 
-  after(() => {
+  after(async () => {
     for (const r of activeRunners) {
       try { r.acpClient?.disposeAll?.({ immediate: true }); } catch {}
       try { r.sessionPool?.disposeAll?.({ immediate: true }); } catch {}
     }
     setDisabledPluginsForSkills([]);
+    if (process.platform === 'win32') await new Promise((resolve) => setTimeout(resolve, 200));
     env.cleanup();
   });
 

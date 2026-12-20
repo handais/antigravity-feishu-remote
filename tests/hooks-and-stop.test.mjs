@@ -465,16 +465,14 @@ describe('Stop hook & PreToolUse hook subprocess contracts', () => {
   it('hooks.json cross-platform wrapper scripts short-circuit non-relevant turns without Node and pass through otherwise', async () => {
     const hooksCfg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks.json'), 'utf8'));
     const runShellHook = (cmdLine, extraEnv = {}, stdinData = '') => new Promise((resolve, reject) => {
-      const shell = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
-      const args = process.platform === 'win32' ? ['/d', '/s', '/c', cmdLine] : ['-c', cmdLine];
       const nextEnv = { ...process.env, ...extraEnv };
       for (const [k, v] of Object.entries(nextEnv)) {
         if (v === undefined) delete nextEnv[k];
       }
-      const child = spawn(shell, args, {
+      const child = spawn(cmdLine, {
+        shell: true,
         cwd: pluginRoot,
         env: nextEnv,
-        windowsVerbatimArguments: process.platform === 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = '';
