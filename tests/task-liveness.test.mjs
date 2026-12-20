@@ -24,7 +24,6 @@ const {
 const { isSlashCommandPrintPrompt, parseAgyStreamLine } = await import('../scripts/lib/agy-runner.mjs');
 const { createAgySessionPool } = await import('../scripts/lib/agy-session-pool.mjs');
 const {
-  buildCompactHandoffContext,
   createTaskRunner,
   createTurnUsageAccumulator,
   formatLargeContextWarning,
@@ -964,15 +963,15 @@ console.log(JSON.stringify({
     assert.ok(!psCardJson.includes('🛑 中止 #2'));
   });
 
-  it('performs instant local summary-rollover /compact and injects condensed context on next turn', async () => {
+  it('runs official agy /compact checkpoint in-place, guards plan mode, and preserves conversationId', async () => {
     assert.equal(isSlashCommandPrintPrompt('/compact'), true);
     assert.equal(isSlashCommandPrintPrompt('/compact 保留待办'), true);
     assert.equal(isSlashCommandPrintPrompt('[agy] /compact'), true);
     assert.equal(isSlashCommandPrintPrompt('hello'), false);
     assert.equal(isSlashCommandPrintPrompt(`/compact ${'x'.repeat(4005)}`), false);
 
-    const oldConvId = 'conv-to-compact';
-    const transcriptDir = path.join(env.geminiDir, 'antigravity-cli', 'brain', oldConvId, '.system_generated', 'logs');
+    const convId = 'conv-to-compact';
+    const transcriptDir = path.join(env.geminiDir, 'antigravity-cli', 'brain', convId, '.system_generated', 'logs');
     fs.mkdirSync(transcriptDir, { recursive: true });
     fs.writeFileSync(
       path.join(transcriptDir, 'transcript.jsonl'),
@@ -986,14 +985,6 @@ console.log(JSON.stringify({
         JSON.stringify({
           step_index: 2,
           type: 'PLANNER_RESPONSE',
-          created_at: '2026-12-06T04:40:30+08:00',
-          input_tokens: 5000,
-          cache_read_tokens: 435000,
-          tool_calls: [{ name: 'update_steps', args: { steps: [{ title: '修正口径', status: 'done' }, { title: '重画对比图', status: 'in_progress' }] } }],
-        }),
-        JSON.stringify({
-          step_index: 3,
-          type: 'PLANNER_RESPONSE',
           created_at: '2026-12-06T04:41:00+08:00',
           input_tokens: 4500,
           cache_read_tokens: 435500,
@@ -1003,40 +994,46 @@ console.log(JSON.stringify({
       'utf8',
     );
 
-    const directSummary = buildCompactHandoffContext({
-      conversationId: oldConvId,
-      cwd: env.workDir,
-      lastTurnArtifacts: { conversationId: oldConvId, files: [path.join(env.workDir, 'draft.md')] },
-      focusNote: '保留对比图路径',
-    });
-    assert.equal(directSummary.previousContextTokens, 440000);
-    assert.equal(directSummary.stepsCount, 2);
-    assert.equal(directSummary.filesCount, 1);
-    assert.ok(directSummary.contextBlock.includes('保留对比图路径'));
-    assert.ok(directSummary.contextBlock.includes('draft.md'));
-    assert.ok(directSummary.contextBlock.includes('重画对比图'));
-    assert.ok(directSummary.contextBlock.includes('修正通过 lint_draft 检查'));
-
-    const promptLog = path.join(env.root, 'compact-prompts.log');
+    const argvLog = path.join(env.root, 'compact-argv.log');
     const fakeScript = `
 import fs from 'node:fs';
-const input = fs.readFileSync(0, 'utf8');
-fs.appendFileSync(${JSON.stringify(promptLog)}, input + '\\n');
-console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-after-compact-fresh' }));
-console.log(JSON.stringify({
-  event: 'result',
-  result: {
-    conversation_id: 'conv-after-compact-fresh',
-    status: 'SUCCESS',
-    response: '已在轻量化新会话继续处理',
-    duration_seconds: 1.2,
-    usage: { input_tokens: 16500, output_tokens: 40, total_tokens: 16540 },
-  },
-}));
+const args = process.argv.slice(2);
+const pIdx = args.indexOf('-p');
+const isPrint = pIdx >= 0;
+let stdinText = '';
+if (!isPrint) stdinText = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify({ args, stdinText }) + '\\n');
+if (isPrint && String(args[pIdx + 1] || '').startsWith('/compact')) {
+  console.log(JSON.stringify({ event: 'init', conversation_id: ${JSON.stringify(convId)}, init: { expanded_commands: [{ name: 'compact', type: 'system' }] } }));
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 3, step_type: 'checkpoint', state: 'DONE' } }));
+  console.log(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: ${JSON.stringify(convId)},
+      status: 'SUCCESS',
+      response: '',
+      duration_seconds: 2.1,
+      usage: { input_tokens: 440000, output_tokens: 320, total_tokens: 440320 },
+    },
+  }));
+} else {
+  console.log(JSON.stringify({ event: 'init', conversation_id: ${JSON.stringify(convId)} }));
+  console.log(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: ${JSON.stringify(convId)},
+      status: 'SUCCESS',
+      response: '已在原会话 Checkpoint 后继续处理',
+      duration_seconds: 1.0,
+      usage: { input_tokens: 18500, output_tokens: 40, total_tokens: 18540 },
+    },
+  }));
+}
 `;
     const fakeBin = createFakeAgyBin(env.root, fakeScript);
     const cfg = loadConfig();
     cfg.agy.bin = fakeBin;
+    cfg.agy.warmSessionPool = false;
     saveConfig(cfg);
     saveState({
       chats: {
@@ -1047,12 +1044,11 @@ console.log(JSON.stringify({
           recentConversations: [],
         },
         oc_compact_active: {
-          conversationId: oldConvId,
+          conversationId: convId,
           cwd: env.workDir,
-          mode: 'accept-edits',
-          persistentSession: true,
-          lastTurnArtifacts: { conversationId: oldConvId, files: [path.join(env.workDir, 'draft.md')] },
-          recentConversations: [],
+          mode: 'plan',
+          persistentSession: false,
+          recentConversations: [{ id: convId, summary: '文章数据对比图检查', cwd: env.workDir, updatedAt: Date.now() }],
         },
       },
       lastP2pChatByOpenId: { ou_test_owner: 'oc_compact_active' },
@@ -1075,13 +1071,13 @@ console.log(JSON.stringify({
       sessionKey: 'oc_compact_empty',
       config: loadConfig(),
     });
-    assert.equal(fs.existsSync(promptLog), false, 'Empty conversation must not spawn agy');
+    assert.equal(fs.existsSync(argvLog), false, 'Empty conversation must not spawn agy');
     const emptyJson = JSON.stringify(calls.repliedCards.at(-1)?.card || {});
     assert.ok(emptyJson.includes('当前暂无可压缩的会话'));
 
-    // 2. Non-empty conversation -> instant local summary rollover without spawning agy
+    // 2. Active conversation (in plan mode) -> spawns official `agy -p "/compact ..."` in `auto` mode and compacts in-place
     await runner.executePrompt({
-      text: '/compact 保留文章路径',
+      text: '[agy] /compact 保留文章路径',
       displayPreview: '/compact 保留文章路径',
       chatId: 'oc_compact_active',
       openId: 'ou_test_owner',
@@ -1089,22 +1085,30 @@ console.log(JSON.stringify({
       sessionKey: 'oc_compact_active',
       config: loadConfig(),
     });
-    assert.equal(fs.existsSync(promptLog), false, 'Rollover /compact must complete locally without spawning agy');
+    assert.equal(fs.existsSync(argvLog), true, 'Official /compact must invoke agy');
+    const invocations = fs.readFileSync(argvLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(invocations.length, 1);
+    const compactArgs = invocations[0].args;
+    assert.equal(compactArgs[compactArgs.indexOf('-p') + 1], '/compact 保留文章路径');
+    assert.equal(compactArgs[compactArgs.indexOf('--conversation') + 1], convId);
+    assert.equal(compactArgs[compactArgs.indexOf('--mode') + 1], 'auto', 'Must override plan mode so agy expands /compact instead of /plan');
+    assert.equal(invocations[0].stdinText, '', 'Official /compact must use -p print mode instead of stdin');
 
-    const rolledCard = calls.repliedCards.at(-1)?.card || {};
-    const rolledJson = JSON.stringify(rolledCard);
-    assert.equal(rolledCard.header?.template, 'green');
-    assert.ok(rolledJson.includes('🗜️ 上下文已压缩（摘要接力就绪）'));
-    assert.ok(rolledJson.includes('440.0k'));
-    assert.ok(rolledJson.includes('保留文章路径'));
+    const compactCard = calls.cardkitUpdates.at(-1)?.card || {};
+    const compactJson = JSON.stringify(compactCard);
+    assert.equal(compactCard.header?.template, 'green');
+    assert.ok(compactJson.includes('🗜️ 上下文已压缩（官方 Checkpoint）'));
+    assert.ok(compactJson.includes('440.0k'));
+    assert.ok(compactJson.includes('保留文章路径'));
+    assert.equal(compactJson.includes('建议 /compact'), false, 'Should suppress stale pre-compact warning on compact completion card');
 
-    const rolledState = loadState().chats.oc_compact_active;
-    assert.equal(rolledState.conversationId, '');
-    assert.equal(rolledState.persistentSession, false);
-    assert.equal(rolledState.pendingHandoff?.source, 'compact');
-    assert.ok(rolledState.recentConversations.some((c) => c.id === oldConvId));
+    const compactedState = loadState().chats.oc_compact_active;
+    assert.equal(compactedState.conversationId, convId, 'Official /compact must preserve the same conversationId in-place');
+    assert.equal(compactedState.mode, 'plan', 'Must not mutate stored chat mode');
+    assert.equal(compactedState.pendingHandoff, null);
+    assert.equal(compactedState.recentConversations.find((c) => c.id === convId)?.summary, '文章数据对比图检查');
 
-    // 3. Next user message starts fresh conversation with injected compact summary and clears pendingHandoff
+    // 3. Next user message continues directly in the SAME conversationId
     await runner.executePrompt({
       text: '继续微调标题',
       displayPreview: '继续微调标题',
@@ -1114,15 +1118,12 @@ console.log(JSON.stringify({
       sessionKey: 'oc_compact_active',
       config: loadConfig(),
     });
-    assert.equal(fs.existsSync(promptLog), true);
-    const sentPrompt = fs.readFileSync(promptLog, 'utf8');
-    assert.ok(sentPrompt.includes('上下文压缩接力摘要'));
-    assert.ok(sentPrompt.includes('保留文章路径'));
-    assert.ok(sentPrompt.includes('继续微调标题'));
-
-    const afterNextState = loadState().chats.oc_compact_active;
-    assert.equal(afterNextState.conversationId, 'conv-after-compact-fresh');
-    assert.equal(afterNextState.pendingHandoff, null);
+    const allInvocations = fs.readFileSync(argvLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(allInvocations.length, 2);
+    assert.equal(allInvocations[1].args[allInvocations[1].args.indexOf('--conversation') + 1], convId);
+    assert.equal(allInvocations[1].args[allInvocations[1].args.indexOf('--mode') + 1], 'plan');
+    assert.ok(allInvocations[1].stdinText.includes('继续微调标题'));
+    assert.equal(allInvocations[1].stdinText.includes('上下文压缩接力摘要'), false);
   });
 
   it('reuses warm sessionPool process for ordinary chats when warmSessionPool is enabled', async () => {
@@ -1130,6 +1131,14 @@ console.log(JSON.stringify({
     const warmScript = `
 import fs from 'node:fs';
 import readline from 'node:readline';
+const args = process.argv.slice(2);
+const pIdx = args.indexOf('-p');
+if (pIdx >= 0) {
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-warm-pool', init: { expanded_commands: [{ name: 'compact', type: 'system' }] } }));
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 5, step_type: 'checkpoint', state: 'DONE' } }));
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-warm-pool', status: 'SUCCESS', response: '', duration_seconds: 0.3 } }));
+  process.exit(0);
+}
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   const msg = JSON.parse(line);

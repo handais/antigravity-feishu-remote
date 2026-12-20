@@ -105,4 +105,62 @@ describe('cardkit-stream fallback and rate-limit regressions', () => {
     assert.ok(calls.patchedCards.length >= 1);
     assert.ok(JSON.stringify(calls.patchedCards.at(-1).card).includes('patch mode ok'));
   });
+
+  it('retries transient TLS disconnect once on cardElement.content without prematurely closing streaming', async () => {
+    const { client, calls } = createMockFeishuClient();
+    let tlsFailOnce = true;
+    const origContent = client.cardkit.v1.cardElement.content;
+    client.cardkit.v1.cardElement.content = async (payload) => {
+      if (tlsFailOnce) {
+        tlsFailOnce = false;
+        throw new Error('Client network socket disconnected before secure TLS connection was established');
+      }
+      return origContent(payload);
+    };
+
+    const session = await createStreamingCardSession(client, {
+      messageId: 'om_u5',
+      chatId: 'oc_stream_5',
+      openId: 'ou_test_owner',
+      minWriteIntervalMs: 10,
+    });
+
+    session.updateStream('recovered after TLS blip');
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(calls.cardkitSettings.length, 0, 'Streaming mode must remain open after transient TLS retry succeeds');
+    assert.ok(calls.cardkitElements.some((e) => String(e.content || '').includes('recovered after TLS blip')));
+
+    await session.finish({ title: '✅ TLS 恢复', template: 'green', markdown: 'ok' });
+  });
+
+  it('falls back to patchCard when longRunUpdate hits Feishu code 300308', async () => {
+    const { client, calls } = createMockFeishuClient({ failCardkitElementTimes: 2 });
+    const origUpdate = client.cardkit.v1.card.update;
+    let updateAttempts = 0;
+    client.cardkit.v1.card.update = async (payload) => {
+      updateAttempts += 1;
+      if (updateAttempts === 1) {
+        return { code: 300308, msg: 'Server Internal Error' };
+      }
+      return origUpdate(payload);
+    };
+
+    const session = await createStreamingCardSession(client, {
+      messageId: 'om_u6',
+      chatId: 'oc_stream_6',
+      openId: 'ou_test_owner',
+      minWriteIntervalMs: 10,
+    });
+
+    session.updateStatus('step 1');
+    await new Promise((r) => setTimeout(r, 25));
+    session.updateStream('trigger longRunUpdate');
+    await new Promise((r) => setTimeout(r, 90));
+
+    assert.equal(updateAttempts, 1);
+    assert.ok(calls.patchedCards.length >= 1, 'longRunUpdate code=300308 should fall back to patchCard');
+
+    await session.finish({ title: '✅ 300308 兜底', template: 'green', markdown: 'done' });
+  });
 });

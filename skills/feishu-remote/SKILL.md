@@ -82,7 +82,7 @@ Run commands with `node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs`:
   ```
   - `check`: runs two-stage preflight (`node --check` + isolated ESM import/export check).
   - `safe-restart`: runs `check` first and aborts without restarting if any error is found.
-  - `backups` / `snapshot` / `rollback`: manages deduplicated known-good code snapshots under `~/.config/antigravity-feishu/backups/` (max 5). In Feishu, users can also tap `♻️ 安全重启`, `⏪ 快照回滚`, or `🧹 磁盘瘦身` (`agy conversations compact`, preview first then confirm) — or send `/ops`, `/reload`, `/check`, `/snapshot`, `/rollback`.
+  - `backups` / `snapshot` / `rollback`: manages deduplicated known-good code snapshots under `~/.config/antigravity-feishu/backups/` (max 5). In Feishu, users can also tap `♻️ 安全重启`, `⏪ 快照回滚`, `🧹 磁盘瘦身` (`agy conversations compact`), or `🗑️ 清理旧会话` (`agy conversations clean --older-than 30d --keep-recent 20`, preview first then confirm) — or send `/ops`, `/reload`, `/check`, `/snapshot`, `/rollback`.
   - `scopes` / `read-doc` / `write-doc`: inspect Feishu Open Platform scopes and read/write Feishu Docx/Wiki documents from CLI (MCP tools `feishu_read_doc` and `feishu_write_doc` are also exposed via `mcp-server.mjs`).
   - `desktop`: read-only scan/FTS5 search of local CLI & Desktop App conversations (`--query`, `--filter`, `--limit`).
   - `node ~/.gemini/config/plugins/feishu-remote/scripts/cli.mjs send-file <path> [--as-file]`: upload and send a local image or file back to Feishu (requires `im:resource` scope).

@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node ./scripts/stop-notify.mjs",
+        "command": "\"./scripts/run-stop-hook.cmd\" stop-notify.mjs",
         "timeout": 15
       }
     ]
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./scripts/pre-tool-approval.mjs",
+            "command": "\"./scripts/run-bridge-hook.cmd\" pre-tool-approval.mjs",
             "timeout": 180
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./scripts/pre-tool-ask-question.mjs",
+            "command": "\"./scripts/run-bridge-hook.cmd\" pre-tool-ask-question.mjs",
             "timeout": 300
           }
         ]

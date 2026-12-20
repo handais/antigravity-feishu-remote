@@ -461,4 +461,50 @@ describe('Stop hook & PreToolUse hook subprocess contracts', () => {
     assert.ok(stopJson.includes('选1并接管'));
     assert.ok(stopJson.includes('选2并接管'));
   });
+
+  it('hooks.json cross-platform wrapper scripts short-circuit non-relevant turns without Node and pass through otherwise', async () => {
+    const hooksCfg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks.json'), 'utf8'));
+    const runShellHook = (cmdLine, extraEnv = {}, stdinData = '') => new Promise((resolve, reject) => {
+      const shell = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
+      const args = process.platform === 'win32' ? ['/d', '/s', '/c', cmdLine] : ['-c', cmdLine];
+      const nextEnv = { ...process.env, ...extraEnv };
+      for (const [k, v] of Object.entries(nextEnv)) {
+        if (v === undefined) delete nextEnv[k];
+      }
+      const child = spawn(shell, args, {
+        cwd: pluginRoot,
+        env: nextEnv,
+        windowsVerbatimArguments: process.platform === 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+      child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+      if (stdinData) child.stdin.write(stdinData);
+      child.stdin.end();
+    });
+
+    const approvalCmd = hooksCfg['feishu-risky-command-guard'].PreToolUse[0].hooks[0].command;
+    const askCmd = hooksCfg['feishu-ask-question-bridge'].PreToolUse[0].hooks[0].command;
+    const stopCmd = hooksCfg['feishu-stop-notify'].Stop[0].command;
+
+    const deskApproval = await runShellHook(approvalCmd, { FEISHU_REMOTE_BRIDGE_CHILD: undefined }, '{}');
+    assert.equal(deskApproval.code, 0, deskApproval.stderr);
+    assert.equal(deskApproval.stdout, '');
+
+    const deskAsk = await runShellHook(askCmd, { FEISHU_REMOTE_BRIDGE_CHILD: undefined }, '{}');
+    assert.equal(deskAsk.code, 0, deskAsk.stderr);
+    assert.equal(deskAsk.stdout, '');
+
+    const bridgeStop = await runShellHook(stopCmd, { FEISHU_REMOTE_BRIDGE_CHILD: '1' }, '{}');
+    assert.equal(bridgeStop.code, 0, bridgeStop.stderr);
+    assert.equal(bridgeStop.stdout.trim(), '{}');
+
+    const bridgeApprovalEmpty = await runShellHook(approvalCmd, { FEISHU_REMOTE_BRIDGE_CHILD: '1' }, '');
+    assert.equal(bridgeApprovalEmpty.code, 0, bridgeApprovalEmpty.stderr);
+    assert.equal(bridgeApprovalEmpty.stdout, '');
+  });
 });

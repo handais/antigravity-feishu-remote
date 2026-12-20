@@ -72,6 +72,7 @@ export function seedDefaultTestConfig(workDir, overrides = {}) {
       timeoutSeconds: 120,
       maxConcurrentRuns: 4,
       warmSessionPool: false,
+      engine: 'stream-json',
       ...(overrides.agy || {}),
     },
     notifications: {

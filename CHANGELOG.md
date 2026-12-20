@@ -8,6 +8,26 @@ All notable changes to **Feishu Remote (飞书远程控制)** are documented in 
 
 ---
 
+## [1.3.0] - 2026-12-19
+
+### Added / 新增
+- **Official `agy acp --stdio` Single-Process Hybrid Engine (`agy-acp-client.mjs`, `/engine`)**
+  - Defaults to a single persistent `agy acp --stdio` process shared across all Feishu chats & topic threads (cutting memory by ~60–75% vs multi-process pools), with 4–6 ms zero-restart hot-switching for `/mode`, `/model`, and `/effort`, startup pre-warming (`prewarm()` + instant `/model` cache seeding), and automatic seamless fallback to `stream-json` for older binaries or async workflows (`/swarm`, `/schedule`, natural-language timers/subagents, or mid-turn async tool handoff).
+  - Native ACP `session/request_permission` interactive Feishu cards with zero-polling in-memory resolution and automatic card expiry patching (`⏱️ 工具授权请求已超时`); `full` mode auto-approves non-risky calls in <1 ms.
+  - Native ACP multimodal prompt blocks (`image` / `audio`, capped at 3.5 MiB per file / 12 MiB total) eliminating the extra `read_file` LLM round-trip for screenshots and voice notes.
+  - Added `/engine [acp|stream-json]` command and live engine/session telemetry in `/status`.
+- **Official CLI Alignments & Gemini Helium Support**
+  - Switched `/compact` to official Antigravity native Checkpoint compaction (`agy acp` / `agy -p "/compact"`), preserving `conversationId` in-place with automatic `plan`-mode safeguard.
+  - Added `🗑️ 清理旧会话` in `/ops` backed by official `agy conversations clean --older-than 30d --keep-recent 20` (`--dry-run` preview + confirmation).
+  - Added background `agy plugin list --json` sync to filter disabled plugin skills from `/` menus without slowing down the 7.5 ms local scanner.
+  - Added first-class `Gemini Helium` (`gemini-helium` / `low|medium|high|xhigh`) support in `/model` quick buttons, ACP model-suffix-to-`thought_level` mapping, and `/usage` quota group matching.
+
+### Changed / 优化
+- **Cross-Platform Polyglot Hook Pre-Filters (`run-bridge-hook.cmd`, `run-stop-hook.cmd`)**: cut desktop `PreToolUse` no-op hook latency from ~81 ms to ~3.6 ms and mobile `Stop` no-op latency from ~74 ms to ~3.1 ms across macOS, Linux, and Windows.
+- **Network & CardKit Stream Hardening (`feishu-api.mjs`, `cardkit-stream.mjs`, `bridge-daemon.mjs`)**: added 1x transient TLS/network disconnect retry, automatic `patchCard` fallback on CardKit `code=300308`, single-line Axios error logging, and tighter 2 MB daemon log pruning.
+
+---
+
 ## [1.2.0] - 2026-12-04
 
 ### Added / 新增

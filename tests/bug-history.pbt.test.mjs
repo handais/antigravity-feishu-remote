@@ -7,29 +7,38 @@ import { createMockFeishuClient, createTestEnv, seedDefaultTestConfig } from './
 import { resolveStableNodeBin } from '../scripts/lib/daemon-ctl.mjs';
 import {
   buildAgyArgs, isSafeCliConversationId, isSlashCommandPrintPrompt, isValidModelName,
+  normalizeAddDirs, prepareSpawnTarget, seedAgyModelsCache, serializeSettingsArg,
 } from '../scripts/lib/agy-runner.mjs';
+import {
+  buildAcpPromptBlocks, buildAcpPromptBlocksAsync, extractModelsFromSessionResult,
+  mapModeToAcp, normalizeAcpUsage, pickPermissionOptionId, resolveAcpEffortValue,
+  resolveAcpModelAndImpliedEffort,
+} from '../scripts/lib/agy-acp-client.mjs';
+import { isAsyncWorkflowPrompt } from '../scripts/lib/agy-session-pool.mjs';
 import {
   DEFAULT_LOW_QUOTA_THRESHOLD, formatQuotaBar, formatResetCountdown, resolveUsageGroupForModel, formatLowQuotaFooterWarning,
 } from '../scripts/lib/agy-usage.mjs';
 import { normalizeAskQuestions, resolveSelectedAnswers } from '../scripts/lib/ask-question-bridge.mjs';
 import {
   enforceTempFullExpiry, formatTimeoutLabel, makeSessionKey, normalizeTempMinutes,
-  parseSessionKey, resolveEffectiveTimeoutSeconds, stripMentions,
+  parseSessionKey, resetChatToNewSession, resolveEffectiveTimeoutSeconds, respondCardOrSend, stripMentions,
 } from '../scripts/lib/bridge-helpers.mjs';
 import { runWithinCallbackBudget } from '../scripts/lib/card-actions.mjs';
 import { clampMarkdownTail } from '../scripts/lib/cardkit-stream.mjs';
-import { classifyCommandRisk, classifyWritePathRisk } from '../scripts/lib/command-guard.mjs';
+import { buildAcpPermissionCard, classifyCommandRisk, classifyWritePathRisk, extractApplyPatchPaths } from '../scripts/lib/command-guard.mjs';
 import { detectTurnCommandBoard, formatCompactDuration, pickActivePendingSchedule } from '../scripts/lib/command-boards.mjs';
-import { getPluginRoot, resolveStopNotifyMode, VALID_NOTIFY_MODES } from '../scripts/lib/config.mjs';
+import { getPluginRoot, maskProxyUrl, resolveStopNotifyMode, VALID_NOTIFY_MODES } from '../scripts/lib/config.mjs';
 import { extractLatestAssistantReply } from '../scripts/lib/desktop-sessions.mjs';
+import { createStderrLogger, isTransientNetworkError } from '../scripts/lib/feishu-api.mjs';
 import {
   buildButtonRowElement, buildCard, buildDirsCard, buildFrequentPanelButtons, buildSectionedCard,
-  chunkButtons, computePanelActionScore, consumePendingCommand, getActivePendingCommand,
-  isValidCommandPrefix, recordPanelActionUsage, sanitizeForFeishuMarkdown, splitMarkdownChunks, stampCardThreadRoot,
+  chunkButtons, clearSkillsCache, computePanelActionScore, consumePendingCommand, discoverLocalSkills,
+  getActivePendingCommand, isValidCommandPrefix, recordPanelActionUsage, sanitizeForFeishuMarkdown,
+  setDisabledPluginsForSkills, splitMarkdownChunks, stampCardThreadRoot,
 } from '../scripts/lib/feishu-cards.mjs';
 import { extractCommentReplyText, extractFeishuDocLinks, parseDocTarget } from '../scripts/lib/feishu-docs.mjs';
 import { buildOAuthAuthorizeUrl, formatTaskDueText, normalizeTaskItem, parseDueTimeInput } from '../scripts/lib/feishu-tasks.mjs';
-import { expandHomePath, maskIdentifier, readFileTail, safeSliceUtf16, truncateSafe, writeExclusiveJson } from '../scripts/lib/io-utils.mjs';
+import { expandHomePath, maskIdentifier, readFileTail, safeSliceUtf16, truncateSafe, withFileLockAsync, writeExclusiveJson } from '../scripts/lib/io-utils.mjs';
 import { buildMultimodalPrompt, isImageFilePath, resolveFeishuFileType, sanitizeFileName } from '../scripts/lib/media.mjs';
 import { compareSemver, parseGithubRepoSlug } from '../scripts/lib/plugin-update.mjs';
 import { filterSensitiveGitDiff, isSensitiveFilePath } from '../scripts/lib/security.mjs';
@@ -482,6 +491,299 @@ test('Bug History PBT (B21-B41): timeouts, diffs, semver, usage, docs & concurre
         assert.equal(sent.length, 1);
       }
     }, { runs: 4 });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Bug History PBT (B42-B65): da3e127, 38a2ff8, v1.3.0 ACP & 19 counterexample fixes', async () => {
+  const env = createTestEnv('feishu-pbt-b42-');
+  seedDefaultTestConfig(env.workDir);
+  try {
+    // B42: normalizeAddDirs deduplicates, trims, and caps at 8
+    forall('B42 normalizeAddDirs cap & dedup', gen.array(gen.pick(['', '  ', './a', './b', './c', './d', './e', './f', './g', './h', './i', './j', './a']), 0, 15), (dirs) => {
+      const out = normalizeAddDirs(dirs);
+      assert.ok(out.length <= 8);
+      assert.equal(new Set(out).size, out.length);
+      for (const d of out) assert.equal(d, d.trim());
+    });
+
+    // B43: serializeSettingsArg handles strings, valid objects, empty objects, and circular objects safely
+    forall('B43 serializeSettingsArg', gen.pick(['', '  ', '{"a":1}', { compactThreshold: 0.7 }, {}, null, undefined]), (val) => {
+      const out = serializeSettingsArg(val);
+      assert.equal(typeof out, 'string');
+      if (val && typeof val === 'object' && Object.keys(val).length > 0) assert.deepEqual(JSON.parse(out), val);
+    });
+
+    // B44: prepareSpawnTarget preserves non-win32 argv and safely quotes win32 .cmd/.bat targets
+    forall('B44 prepareSpawnTarget', gen.tuple(gen.pick(['agy', '/usr/local/bin/agy', 'C:\\Program Files\\agy.cmd']), gen.array(gen.pick(['--mode', 'auto', 'a b', '"x"']), 0, 4)), ([cmd, args]) => {
+      const res = prepareSpawnTarget(cmd, args);
+      assert.equal(typeof res.command, 'string');
+      assert.ok(Array.isArray(res.args));
+      if (process.platform !== 'win32') { assert.equal(res.command, cmd); assert.deepEqual(res.args, args); }
+    });
+
+    // B45: maskProxyUrl NEVER leaks username or password credentials
+    forall('B45 maskProxyUrl credential redaction', gen.tuple(
+      gen.pick(['http', 'https', 'socks5']),
+      gen.pick(['alice', 'bot_user']),
+      gen.pick(['s3cr3tPass', 'tok_987654']),
+      gen.pick(['127.0.0.1:7890', 'proxy.internal:8080']),
+    ), ([proto, user, pass, host]) => {
+      const masked = maskProxyUrl(`${proto}://${user}:${pass}@${host}`);
+      assert.equal(masked.includes(user), false, `leaked user in ${masked}`);
+      assert.equal(masked.includes(pass), false, `leaked pass in ${masked}`);
+      assert.ok(masked.includes(host));
+    });
+
+    // B46: withFileLockAsync enforces strict mutual exclusion across concurrent async callers
+    {
+      const lockFile = path.join(env.configDir, '.b46-async.lock');
+      let inCritical = 0, maxConcurrent = 0;
+      await Promise.all(Array.from({ length: 6 }, (_, i) => withFileLockAsync(lockFile, async () => {
+        inCritical += 1;
+        maxConcurrent = Math.max(maxConcurrent, inCritical);
+        await new Promise((r) => setTimeout(r, 8));
+        inCritical -= 1;
+        return i;
+      }, { timeoutMs: 3000, pollMs: 5 })));
+      assert.equal(maxConcurrent, 1, 'withFileLockAsync allowed concurrent critical section entry');
+    }
+
+    // B47: baseCwd resolution in isSensitiveFilePath & mixed quoted/unquoted git rename diff redaction
+    forall('B47 baseCwd & mixed rename diff redaction', gen.pick(['.env', '.env.local', 'id_rsa', 'secrets.pem']), (secName) => {
+      assert.equal(isSensitiveFilePath(secName, { baseCwd: env.workDir }), true);
+      const diff1 = `diff --git a/safe.txt "b/dir with space/${secName}"\n+LEAK=1\ndiff --git a/ok.mjs b/ok.mjs\n+ok`;
+      const diff2 = `diff --git "a/dir with space/${secName}" b/safe.txt\n-LEAK=2\ndiff --git a/ok.mjs b/ok.mjs\n+ok`;
+      for (const d of [diff1, diff2]) {
+        const res = filterSensitiveGitDiff(d, { cwd: env.workDir });
+        assert.equal(res.diff.includes('LEAK='), false, `leaked secret in mixed rename diff: ${d}`);
+        assert.ok(res.diff.includes('+ok'));
+        assert.ok(res.skippedFiles.length >= 1);
+      }
+    });
+
+    // B48: All 7 newly discovered command-guard shell bypasses are blocked
+    forall('B48 command-guard 7 bypasses', gen.pick([
+      '{ rm -rf /tmp/x; }',
+      '( rm -rf /tmp/x )',
+      'env -i rm -rf /tmp/x',
+      'env -u PATH -- rm -rf /tmp/x',
+      'nohup rm -rf /tmp/x',
+      'timeout 5 rm -rf /tmp/x',
+      'time nice -n 10 rm -rf /tmp/x',
+      'stdbuf -o0 rm -rf /tmp/x',
+      'git -C "/tmp/my repo" push --force origin main',
+      'git --git-dir=/tmp/r reset --hard HEAD~1',
+      'python3 -u -c "import os; os.remove(\'x\')"',
+      'node --input-type=module -e "import fs from \'node:fs\'; fs.rmSync(\'/tmp/x\', {recursive:true})"',
+      '"rm" -rf /tmp/x',
+      "''rm -rf /tmp/x",
+      "r'm' -rf /tmp/x",
+    ]), (cmd) => {
+      const res = classifyCommandRisk(cmd);
+      assert.equal(res.risky, true, `Bypass missed: ${cmd}`);
+    });
+
+    // B49: extractApplyPatchPaths extracts Update/Add/Delete/Move targets reliably
+    forall('B49 extractApplyPatchPaths', gen.tuple(gen.pick(['.env', 'src/app.mjs', '~/.ssh/id_rsa']), gen.pick(['new.mjs', '.env.prod'])), ([p1, p2]) => {
+      const patch = `*** Begin Patch\n*** Update File: ${p1}\n*** Move to: ${p2}\n@@ -1 +1 @@\n-a\n+b\n*** Add File: extra.txt\n+hi\n*** End Patch`;
+      const paths = extractApplyPatchPaths(patch);
+      assert.deepEqual(paths, [p1, p2, 'extra.txt']);
+      if (p1 === '.env' || p1 === '~/.ssh/id_rsa' || p2 === '.env.prod') {
+        assert.equal(paths.some((p) => classifyWritePathRisk(p, env.workDir).risky), true);
+      }
+    });
+
+    // B50: resetChatToNewSession increments sessionGeneration monotonically & clears transient fields
+    forall('B50 resetChatToNewSession monotonic generation', gen.int(0, 50), (gen0) => {
+      const cs = { conversationId: 'c1', pendingHandoff: { id: 'd1' }, originDesktopSession: { id: 'd1' }, persistentSession: true, pendingCommand: { prefix: '/plan' }, sessionGeneration: gen0 };
+      resetChatToNewSession(cs);
+      assert.equal(cs.conversationId, '');
+      assert.equal(cs.pendingHandoff, null);
+      assert.equal(cs.originDesktopSession, null);
+      assert.equal(cs.persistentSession, false);
+      assert.equal(cs.sessionGeneration, gen0 + 1);
+    });
+
+    // B51: respondCardOrSend marks __alreadySent when sending out-of-band
+    await forallAsync('B51 respondCardOrSend __alreadySent', gen.bool(), async (inplace) => {
+      let sent = 0;
+      const res = await respondCardOrSend({
+        inplace,
+        sendToTarget: async () => { sent += 1; return 'om_1'; },
+        card: buildCard({ title: 'T', markdown: 'ok' }),
+        inplaceToast: 'in', sendToast: 'out',
+      });
+      if (inplace) { assert.equal(sent, 0); assert.ok(res.card?.data); assert.equal(Boolean(res.__alreadySent), false); }
+      else { assert.equal(sent, 1); assert.equal(res.__alreadySent, true); }
+    }, { runs: 6 });
+
+    // B52: buildAcpPromptBlocks & buildAcpPromptBlocksAsync cap items/bytes and block sensitive files
+    {
+      const okImg = path.join(env.workDir, 'pic.png');
+      fs.writeFileSync(okImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+      const envSecret = path.join(env.workDir, '.env');
+      fs.writeFileSync(envSecret, 'SECRET=1', 'utf8');
+      const syncBlocks = buildAcpPromptBlocks('hi', [
+        { kind: 'image', localPath: okImg },
+        { kind: 'image', localPath: envSecret },
+      ]);
+      const asyncBlocks = await buildAcpPromptBlocksAsync('hi', [
+        { kind: 'image', localPath: okImg },
+        { kind: 'image', localPath: envSecret },
+      ]);
+      assert.deepEqual(asyncBlocks, syncBlocks);
+      assert.equal(syncBlocks.length, 2, 'must include text + safe image, and block .env');
+      assert.equal(syncBlocks[1].type, 'image');
+      assert.equal(syncBlocks[1].mimeType, 'image/png');
+    }
+
+    // B53: resolveAcpModelAndImpliedEffort strips effort suffix when model lacks suffixed option
+    forall('B53 resolveAcpModelAndImpliedEffort', gen.pick(['gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-carbon-low', 'gemini-4-neon-max', 'gemini-4-neon']), (model) => {
+      const cfgOpts = [{ id: 'model', category: 'model', options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-carbon' }] }];
+      const res = resolveAcpModelAndImpliedEffort(model, cfgOpts);
+      assert.ok(['gemini-4-neon', 'gemini-4-carbon'].includes(res.model));
+      if (model.endsWith('-xhigh')) assert.equal(res.impliedEffort, 'xhigh');
+      else if (model.endsWith('-max')) assert.equal(res.impliedEffort, 'max');
+      else if (model === 'gemini-4-neon') assert.equal(res.impliedEffort, '');
+    });
+
+    // B54: resolveAcpEffortValue maps max->xhigh and none->low gracefully when exact unavailable
+    forall('B54 resolveAcpEffortValue fallback', gen.pick(['max', 'none', 'low', 'high']), (eff) => {
+      const cfgOpts = [{ id: 'thought_level', category: 'thought_level', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] }];
+      const mapped = resolveAcpEffortValue(eff, cfgOpts);
+      assert.ok(['low', 'medium', 'high', 'xhigh'].includes(mapped), `unexpected mapping ${eff} -> ${mapped}`);
+      if (eff === 'max') assert.equal(mapped, 'xhigh');
+      if (eff === 'none') assert.equal(mapped, 'low');
+    });
+
+    // B55: mapModeToAcp maps known modes cleanly
+    forall('B55 mapModeToAcp', gen.pick(['full', 'auto', 'plan', 'accept-edits', 'unknown']), (m) => {
+      const out = mapModeToAcp(m);
+      assert.ok(['auto', 'default', 'plan', 'accept-edits'].includes(out));
+    });
+
+    // B56: pickPermissionOptionId NEVER returns an allow option when wantAllow=false
+    forall('B56 pickPermissionOptionId fail-closed', gen.pick([
+      [{ optionId: 'a1', kind: 'allow_once', name: 'Allow' }],
+      [{ optionId: 'a1', kind: 'allow_always', name: 'Always Allow' }],
+      [{ optionId: 'a1', kind: 'allow_once', name: 'Allow' }, { optionId: 'r1', kind: 'reject_once', name: 'Reject' }],
+      [],
+    ]), (opts) => {
+      const denyId = pickPermissionOptionId(opts, false);
+      const hasReject = opts.some((o) => /reject|deny/i.test(o.kind || o.name));
+      if (!hasReject) assert.equal(denyId, '', 'pickPermissionOptionId(opts, false) must return empty string when only allow options exist');
+      else assert.equal(denyId, 'r1');
+    });
+
+    // B57: normalizeAcpUsage produces non-negative totals & handles both camelCase and snake_case
+    forall('B57 normalizeAcpUsage', gen.record({
+      inT: gen.int(0, 50000), outT: gen.int(0, 5000), cacheT: gen.int(0, 20000), camel: gen.bool(),
+    }), ({ inT, outT, cacheT, camel }) => {
+      const raw = camel
+        ? { inputTokens: inT, outputTokens: outT, cachedReadTokens: cacheT }
+        : { input_tokens: inT, output_tokens: outT, cache_read_tokens: cacheT };
+      const u = normalizeAcpUsage(raw);
+      assert.equal(u.input_tokens, inT);
+      assert.equal(u.output_tokens, outT);
+      assert.equal(u.cache_read_tokens, cacheT);
+      assert.equal(u.total_tokens, inT + outT);
+    });
+
+    // B58: extractModelsFromSessionResult & seedAgyModelsCache round-trip
+    {
+      const models = extractModelsFromSessionResult({
+        configOptions: [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }, { value: 'gemini-4-carbon', name: 'Gemini Carbon' }] }],
+      });
+      assert.deepEqual(models, ['gemini-4-neon', 'gemini-4-carbon']);
+      seedAgyModelsCache({ agy: { bin: 'agy' } }, models);
+    }
+
+    // B59: isAsyncWorkflowPrompt recognizes slash commands AND natural-language Chinese/English patterns
+    forall('B59 isAsyncWorkflowPrompt', gen.tuple(gen.pick([
+      '/swarm build it', '/teamwork audit', '/schedule 5m remind me',
+      '5分钟后提醒我开会', '每小时巡检一次日志', 'remind me in 10 minutes', 'spawn subagent to review',
+      '普通的问答请帮我解释这段代码',
+    ])), ([txt]) => {
+      const expected = !txt.startsWith('普通');
+      assert.equal(isAsyncWorkflowPrompt(txt), expected, `mismatch for: ${txt}`);
+    });
+
+    // B60: isTransientNetworkError & createStderrLogger nested array header redaction
+    forall('B60 isTransientNetworkError', gen.pick(['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'EPIPE', 'ENOTFOUND', 'EINVAL']), (code) => {
+      assert.equal(isTransientNetworkError({ code, message: 'err' }), code !== 'EINVAL');
+    });
+    {
+      const origErr = console.error;
+      const logged = [];
+      console.error = (...a) => logged.push(a.join(' '));
+      try {
+        const logger = createStderrLogger();
+        logger.error('req fail', [{ config: { url: 'https://open.feishu.cn/x', headers: { Authorization: 'Bearer SUPER_SECRET_TOK' } }, response: { status: 400, data: { code: 1, msg: 'bad' } } }]);
+      } finally { console.error = origErr; }
+      const joined = logged.join('\n');
+      assert.equal(joined.includes('SUPER_SECRET_TOK'), false, 'nested array Authorization header leaked in logger!');
+    }
+
+    // B61: isConversationNotFoundError recognizes conversation/session/trajectory not found variants
+    forall('B61 isConversationNotFoundError variants', gen.pick([
+      'conversation "abc" not found',
+      'session "abc" not found',
+      'trajectory abc does not exist',
+      'unknown error',
+    ]), (err) => {
+      const hit = isConversationNotFoundError({ status: 'ERROR', error: err, response: '' }, 'abc');
+      assert.equal(hit, err !== 'unknown error');
+    });
+
+    // B62: resolveUsageGroupForModel covers helium/orchestrator/carbon/neon/claude/gpt
+    forall('B62 usage group model routing', gen.tuple(gen.pick([
+      ['gemini-helium-high', 'gemini'],
+      ['orchestrator-neon', 'gemini'],
+      ['gemini-4-carbon', 'gemini'],
+      ['claude-sonnet-5', '3p'],
+      ['gpt-5-codex', '3p'],
+    ])), ([[model, expectedKey]]) => {
+      const snap = { groups: [{ key: 'gemini', name: 'Gemini', buckets: [] }, { key: '3p', name: 'Claude/GPT', buckets: [] }] };
+      assert.equal(resolveUsageGroupForModel(snap, model)?.key, expectedKey);
+    });
+
+    // B63: discoverLocalSkills filters disabled plugins by BOTH directory name AND plugin.json name
+    {
+      const fakeHome = path.join(env.root, 'skills-home');
+      const mkPlugin = (dir, manifestName, skillName) => {
+        const pDir = path.join(fakeHome, '.gemini', 'config', 'plugins', dir);
+        fs.mkdirSync(path.join(pDir, 'skills', skillName), { recursive: true });
+        fs.writeFileSync(path.join(pDir, 'plugin.json'), JSON.stringify({ name: manifestName }), 'utf8');
+        fs.writeFileSync(path.join(pDir, 'skills', skillName, 'SKILL.md'), `---\nname: ${skillName}\ndescription: test\n---\n`, 'utf8');
+      };
+      mkPlugin('dir-alpha', 'manifest-alpha', 'sk-alpha');
+      mkPlugin('dir-beta', 'manifest-beta', 'sk-beta');
+      mkPlugin('dir-gamma', 'manifest-gamma', 'sk-gamma');
+      try {
+        setDisabledPluginsForSkills(['dir-alpha', 'manifest-beta']);
+        clearSkillsCache();
+        const found = discoverLocalSkills({ homeDir: fakeHome }).map((s) => s.name);
+        assert.deepEqual(found, ['sk-gamma']);
+      } finally {
+        setDisabledPluginsForSkills([]);
+        clearSkillsCache();
+      }
+    }
+
+    // B64: buildAcpPermissionCard respects <= 5 columns across all statuses
+    forall('B64 buildAcpPermissionCard', gen.pick(['pending', 'allowed', 'denied', 'expired']), (status) => {
+      const card = buildAcpPermissionCard({ request: { id: 'p1', title: 'Run cmd', toolName: 'run_command', commandLine: 'rm -rf /tmp/x', reason: 'test', cwd: env.workDir, timeoutSeconds: 120 }, status, decidedBy: 'ou_1' });
+      assert.equal(card.schema, '2.0');
+      for (const el of card.body.elements) if (el.tag === 'column_set') assert.ok(el.columns.length <= 5);
+    });
+
+    // B65: parseSessionKey strictly splits on '#' (never '::')
+    forall('B65 parseSessionKey # delimiter', gen.tuple(gen.pick(['oc_chat1', 'oc_chat2']), gen.pick(['om_root1', 'om_root2'])), ([chat, root]) => {
+      assert.deepEqual(parseSessionKey(`${chat}#${root}`), { chatId: chat, threadRootId: root });
+      assert.deepEqual(parseSessionKey(`${chat}::${root}`), { chatId: `${chat}::${root}`, threadRootId: '' });
+    });
   } finally {
     env.cleanup();
   }

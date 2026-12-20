@@ -255,7 +255,8 @@ https://github.com/handais/antigravity-feishu-remote
    - `/queue`：查看和管理当前对话的排队任务列表（支持单条取消或清空）
    - `/doc`：读取或生成飞书云文档（`/doc <链接|ID>`、`/doc create 标题 | Markdown`、`/doc write 链接 | Markdown`）
    - `/tasks`（或 `/todo`）：查看、新建（`/tasks add 标题 | 说明`）、勾选完成或一键交给 Antigravity 执行飞书任务中心待办（需先配置 OAuth 回调并运行一次 `cli.mjs auth`）
-   - `/ops`（或 `/backups`）：打开**运维与自迭代面板**（查看运行版本 vs 磁盘版本、触发代码体检、保存快照、安全重启、二次确认回滚历史快照，以及一键 `🧹 磁盘瘦身` 预览并清理 `agy` 历史对话缓存）
+   - `/ops`（或 `/backups`）：打开**运维与自迭代面板**（查看运行版本 vs 磁盘版本、触发代码体检、保存快照、安全重启、二次确认回滚历史快照，以及一键 `🧹 磁盘瘦身` 与 `🗑️ 清理旧会话` 调用官方 `agy conversations compact / clean` 预览并释放空间）
+   - `/engine [acp|stream-json]`：查看或切换底层执行引擎（默认 `acp` 单进程复用，支持 4ms 热切模式/模型/强度、原生多模态直传与零轮询审批，异步定时/多代理自动路由热池）
    - `/update`：检查 GitHub Release 与远端提交更新，支持一键安全升级（自动备份快照、同步依赖、预检重启，失败自动回滚）
    - `/reload`：执行语法 + ESM 导入双阶段预检，通过后安全重启守护进程并推送上线确认卡片
    - `/check`：仅执行插件脚本代码体检（`node --check` + 导入导出检查），不重启

@@ -14,7 +14,9 @@ const {
   getLogPaths,
   getPluginRoot,
   loadConfig,
+  loadConfigReadonly,
   loadState,
+  loadStateReadonly,
   updateState,
 } = await import('../scripts/lib/config.mjs');
 const { runPreflightCheck } = await import('../scripts/lib/self-ops.mjs');
@@ -216,6 +218,36 @@ results.push(measureSync('filter_sensitive_diff_100', 100, () => filterSensitive
   }
   results.push({ name: 'ipc_decision_wakeup', iters: 3, totalMs: +totalLag.toFixed(2), avgMs: +(totalLag / 3).toFixed(4) });
 }
+
+// Bench 15: preflight warm cache hit (2nd call with identical script mtimes)
+results.push(measureSync('preflight_warm_cached', 20, () => runPreflightCheck(pluginRoot)));
+
+// Bench 16-17: real-world hook shell wrapper fast-path (non-bridge child / bridge child)
+if (process.platform !== 'win32') {
+  results.push(measureSync('hook_wrapper_bridge_noop', 10, () => {
+    execFileSync('/bin/sh', [path.join(pluginRoot, 'scripts/run-bridge-hook.cmd'), 'pre-tool-approval.mjs'], {
+      input: '{}',
+      env: { ...process.env, FEISHU_REMOTE_BRIDGE_CHILD: '0' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  }));
+  results.push(measureSync('hook_wrapper_stop_noop', 10, () => {
+    execFileSync('/bin/sh', [path.join(pluginRoot, 'scripts/run-stop-hook.cmd'), 'stop-notify.mjs'], {
+      input: '{}',
+      env: { ...process.env, FEISHU_REMOTE_BRIDGE_CHILD: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  }));
+}
+
+// Bench 18: detectAgyBin pure-JS PATH scan (warm/cold)
+results.push(measureSync('detect_agy_bin_scan', 100, () => detectAgyBin()));
+
+// Bench 19: readonly config & state hot reads
+results.push(measureSync('config_state_readonly_loads', 200, () => {
+  loadConfigReadonly();
+  loadStateReadonly();
+}));
 
 env.cleanup();
 console.log(JSON.stringify(results, null, 2));

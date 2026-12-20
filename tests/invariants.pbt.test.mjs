@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { forall, forallAsync, gen } from './pbt-harness.mjs';
 import { createFakeAgyBin, createMockFeishuClient, createTestEnv, seedDefaultTestConfig, seedFakeGeminiStores } from './helpers.mjs';
 import { buildAgyArgs, buildChildEnv, isSafeCliConversationId, isSlashCommandPrintPrompt, isValidModelName, VALID_EFFORTS } from '../scripts/lib/agy-runner.mjs';
+import { createAgyAcpClient, pickPermissionOptionId } from '../scripts/lib/agy-acp-client.mjs';
 import { createAgySessionPool } from '../scripts/lib/agy-session-pool.mjs';
 import { createUsageTracker, resolveUsageGroupForModel } from '../scripts/lib/agy-usage.mjs';
 import { createAskRequest, toggleAskSelection, tryWriteAskDecisionExclusive } from '../scripts/lib/ask-question-bridge.mjs';
@@ -18,7 +19,7 @@ import { classifyCommandRisk, classifyWritePathRisk, createApprovalRequest, tryW
 import { readTranscriptCommandTelemetry } from '../scripts/lib/command-boards.mjs';
 import { getConfigPath, getPluginRoot, getStatePath, saveUserAuth, updateConfig, updateState } from '../scripts/lib/config.mjs';
 import { getDesktopSessionMeta, listDesktopSessions } from '../scripts/lib/desktop-sessions.mjs';
-import { sendLocalMedia } from '../scripts/lib/feishu-api.mjs';
+import { sendCard, sendLocalMedia } from '../scripts/lib/feishu-api.mjs';
 import { buildButtonRowElement, buildCard, buildEffortCard, buildSectionedCard, canonicalizeDirPath } from '../scripts/lib/feishu-cards.mjs';
 import { extractFeishuDocLinks } from '../scripts/lib/feishu-docs.mjs';
 import { createFeishuTask, refreshUserAccessToken } from '../scripts/lib/feishu-tasks.mjs';
@@ -26,7 +27,8 @@ import { withFileLock } from '../scripts/lib/io-utils.mjs';
 import { buildMultimodalPrompt } from '../scripts/lib/media.mjs';
 import { buildCliResumeCommand } from '../scripts/lib/mobile-handoff.mjs';
 import { filterSensitiveGitDiff, isSensitiveFilePath } from '../scripts/lib/security.mjs';
-import { createBackupSnapshot, listBackupSnapshots } from '../scripts/lib/self-ops.mjs';
+import { createBackupSnapshot, listBackupSnapshots, restoreBackupSnapshot } from '../scripts/lib/self-ops.mjs';
+import { handleSlashCommand } from '../scripts/lib/slash-commands.mjs';
 import { createTaskRunner } from '../scripts/lib/task-runner.mjs';
 import { resolveTarget, TOOLS } from '../scripts/mcp-server.mjs';
 
@@ -465,6 +467,257 @@ test('Concurrency, Card, Routing & Usage Invariants (INV-CONC-1..5, INV-CARD-1..
     for (const toolName of eagerTools) {
       assert.equal(toolNames.has(toolName), true, `eager tool ${toolName} must exist in mcp-server TOOLS`);
       assert.ok(`mcp_feishu-remote_tools_${toolName}`.length <= 64);
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Formal Invariants & Counterexample Proofs (INV-ACP-1..7, INV-HOOK-1..3, INV-POOL-1, INV-ROLLBACK-1, INV-NET-1, INV-ENGINE-1)', async () => {
+  const env = createTestEnv('feishu-inv-formal-');
+  const cfg = seedDefaultTestConfig(env.workDir);
+  try {
+    // INV-ACP-1..7: Fake ACP binary testing concurrent serialization, pre-abort, eviction, timeout cancel, full-mode risky guard, cumulative usage, /compact plan restore, double-click permission cache
+    const acpLog = path.join(env.root, 'acp-inv.jsonl');
+    const fakeAcp = createFakeAgyBin(env.root, `
+      import fs from 'node:fs';
+      import readline from 'node:readline';
+      const logFile = ${JSON.stringify(acpLog)};
+      const log = (o) => fs.appendFileSync(logFile, JSON.stringify(o) + '\\n');
+      const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+      let seq = 0, permSeq = 0;
+      const pendingPerm = new Map();
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && !msg.method && pendingPerm.has(msg.id)) {
+          const fn = pendingPerm.get(msg.id); pendingPerm.delete(msg.id); fn(msg); return;
+        }
+        const { id, method, params = {} } = msg;
+        log({ method, params });
+        if (method === 'initialize') { send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }); return; }
+        if (method === 'session/new' || method === 'session/resume') {
+          const sid = params.sessionId || ('s-' + (++seq));
+          send({ jsonrpc: '2.0', id, result: { sessionId: sid, configOptions: [
+            { id: 'mode', category: 'mode', currentValue: 'default', options: [{ value: 'default' }, { value: 'auto' }, { value: 'plan' }] },
+            { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+            { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'low' }, { value: 'high' }, { value: 'xhigh' }] },
+          ] } });
+          return;
+        }
+        if (method === 'session/set_config_option' || method === 'session/close') { send({ jsonrpc: '2.0', id, result: {} }); return; }
+        if (method === 'session/cancel') { return; }
+        if (method === 'session/prompt') {
+          const sid = params.sessionId, text = String(params.prompt?.[0]?.text || '');
+          if (text === 'SLOW_CANCEL') {
+            // Never respond until cancelled; also emit a pending permission
+            const pid = 'p-' + (++permSeq);
+            send({ jsonrpc: '2.0', id: pid, method: 'session/request_permission', params: { sessionId: sid, toolCall: { title: 'run_command', rawInput: { CommandLine: 'rm -rf /tmp/z' } }, options: [{ optionId: 'a', kind: 'allow_once' }, { optionId: 'r', kind: 'reject_once' }] } });
+            return;
+          }
+          if (text === 'FULL_RISKY_PATCH') {
+            const pid = 'p-' + (++permSeq);
+            pendingPerm.set(pid, (reply) => {
+              const out = reply?.result?.outcome?.optionId || reply?.result?.outcome?.outcome || 'none';
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'perm:' + out } } } });
+              send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+            });
+            send({ jsonrpc: '2.0', id: pid, method: 'session/request_permission', params: { sessionId: sid, toolCall: { title: 'apply_patch', rawInput: { patch: '*** Begin Patch\\n*** Update File: .env\\n@@ -1 +1 @@\\n-A=1\\n+A=2\\n*** End Patch' } }, options: [{ optionId: 'a', kind: 'allow_once' }, { optionId: 'r', kind: 'reject_once' }] } });
+            return;
+          }
+          if (text === 'CUMULATIVE_USAGE') {
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 12000, _meta: { antigravity: { turnUsage: { inputTokens: 1000, outputTokens: 50 } } } } } });
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 25000, _meta: { antigravity: { turnUsage: { inputTokens: 2500, outputTokens: 150 } } } } } });
+            send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 2500, outputTokens: 150 } } });
+            return;
+          }
+          if (text === '/compact') {
+            send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'compact boom' } });
+            return;
+          }
+          setTimeout(() => {
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'echo:' + text } } } });
+            send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+          }, text === 'CONC_1' ? 60 : 10);
+        }
+      });
+    `);
+    const acpCfg = { ...cfg, agy: { ...cfg.agy, bin: fakeAcp, defaultCwd: env.workDir } };
+    const acp = createAgyAcpClient({ maxLoadedSessions: 2 });
+    try {
+      // INV-ACP-3: pre-aborted AbortSignal returns ABORTED with zero spawn
+      const preAc = new AbortController(); preAc.abort();
+      const preRes = await acp.runTurn({ prompt: 'never', cwd: env.workDir, config: acpCfg, signal: preAc.signal });
+      assert.equal(preRes.aborted, true);
+      assert.equal(acp.getStats().running, false);
+
+      // INV-ACP-2: concurrent runTurn calls on shared conversationId serialize cleanly
+      const first = await acp.runTurn({ prompt: 'INIT', cwd: env.workDir, config: acpCfg });
+      const [c1, c2] = await Promise.all([
+        acp.runTurn({ prompt: 'CONC_1', conversationId: first.conversationId, cwd: env.workDir, config: acpCfg }),
+        acp.runTurn({ prompt: 'CONC_2', conversationId: first.conversationId, cwd: env.workDir, config: acpCfg }),
+      ]);
+      assert.equal(c1.response, 'echo:CONC_1');
+      assert.equal(c2.response, 'echo:CONC_2');
+      assert.equal(acp.getStats().activeTurns, 0);
+
+      // INV-ACP-4: maxLoadedSessions eviction keeps loadedSessions <= 2
+      await acp.runTurn({ prompt: 'S2', cwd: env.workDir, config: acpCfg });
+      await acp.runTurn({ prompt: 'S3', cwd: env.workDir, config: acpCfg });
+      assert.ok(acp.getStats().loadedSessions <= 2);
+
+      // INV-ACP-6: full mode still intercepts risky apply_patch (.env) when guard enabled, and double-click preserves decision
+      let permHit = null;
+      const riskyRes = await acp.runTurn({
+        prompt: 'FULL_RISKY_PATCH', cwd: env.workDir, mode: 'full', config: acpCfg,
+        onPermissionRequest: async ({ permId, request }) => {
+          permHit = request;
+          const r1 = acp.resolvePermission(permId, { decision: 'deny', decidedBy: 'ou_owner' });
+          assert.equal(r1.found, true); assert.equal(r1.alreadyResolved, false);
+          const r2 = acp.resolvePermission(permId, { decision: 'allow', decidedBy: 'ou_other' });
+          assert.equal(r2.found, true); assert.equal(r2.alreadyResolved, true);
+          assert.equal(r2.decision, 'deny'); assert.equal(r2.decidedBy, 'ou_owner');
+        },
+      });
+      assert.ok(permHit, 'full mode MUST invoke onPermissionRequest for risky apply_patch to .env');
+      assert.equal(riskyRes.response, 'perm:r');
+
+      // INV-ACP-7: cumulative usage_update does not overcount & preserves context_tokens; /compact restores plan mode on error
+      const usageEvents = [];
+      await acp.runTurn({ prompt: 'CUMULATIVE_USAGE', cwd: env.workDir, config: acpCfg, onEvent: (e) => { if (e.kind === 'step_update' && e.stepType === 'usage') usageEvents.push(e); } });
+      assert.equal(usageEvents.length, 2);
+      assert.equal(usageEvents[1].cumulativeUsage, true);
+      assert.equal(usageEvents[1].usage.context_tokens, 25000);
+      assert.equal(usageEvents[1].usage.input_tokens, 2500);
+
+      const compactErr = await acp.runTurn({ prompt: '/compact', conversationId: first.conversationId, cwd: env.workDir, mode: 'plan', isCompactTurn: true, config: acpCfg });
+      assert.equal(compactErr.status, 'ERROR');
+      assert.match(compactErr.error, /compact boom/);
+      const logLines = fs.readFileSync(acpLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      const modeSets = logLines.filter((e) => e.method === 'session/set_config_option' && e.params?.configId === 'mode').map((e) => e.params.value);
+      assert.equal(modeSets[modeSets.length - 1], 'plan', '/compact failure must restore plan mode in finally');
+
+      // INV-ACP-5: timeout sends session/cancel and expires pending permission
+      let expiredHit = false;
+      const toRes = await acp.runTurn({
+        prompt: 'SLOW_CANCEL', cwd: env.workDir, mode: 'auto', timeoutSeconds: 0.2, config: acpCfg,
+        onPermissionRequest: async () => ({ messageId: 'om_perm_1', onExpire: () => { expiredHit = true; } }),
+      });
+      assert.equal(toRes.status, 'ERROR');
+      assert.match(toRes.error, /timed out/i);
+      assert.equal(expiredHit, true);
+      const afterCancelLogs = fs.readFileSync(acpLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.ok(afterCancelLogs.some((e) => e.method === 'session/cancel'));
+      assert.equal(pickPermissionOptionId([{ optionId: 'a', kind: 'allow_once' }], false), '');
+    } finally {
+      acp.disposeAll({ immediate: true });
+    }
+
+    // INV-HOOK-1..3: pre-tool-approval.mjs '#' topic routing, apply_patch .env denial in plan mode, and highest lastActiveAt chat selection
+    updateState((s) => {
+      s.chats['oc_old#om_old_root'] = { conversationId: 'conv-dup', lastActiveAt: 1000, cwd: env.workDir };
+      s.chats['oc_new#om_new_root'] = { conversationId: 'conv-dup', lastActiveAt: 999999, cwd: env.workDir };
+    });
+    const patchPlanOut = JSON.parse(execFileSync(process.execPath, [path.join(getPluginRoot(), 'scripts/pre-tool-approval.mjs')], {
+      input: JSON.stringify({ conversation_id: 'conv-dup', toolCall: { name: 'apply_patch', args: { patch: '*** Begin Patch\n*** Update File: .env\n@@ -1 +1 @@\n-X=1\n+X=2\n*** End Patch' } }, cwd: env.workDir }),
+      env: { ...process.env, FEISHU_REMOTE_BRIDGE_CHILD: '1', FEISHU_REMOTE_MODE: 'plan', FEISHU_REMOTE_CONFIG_DIR: env.configDir },
+      encoding: 'utf8',
+    }));
+    assert.equal(patchPlanOut.decision, 'deny');
+
+    // INV-POOL-1: release(runKey) defers while asyncTurn is live & finishes after asyncTurn completes
+    const asyncFakeBin = createFakeAgyBin(env.root, `
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', () => {
+        console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-pool-live' }));
+        console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-pool-live', status: 'SUCCESS', response: 'init done' } }));
+        setTimeout(() => {
+          console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 2, step_type: 'tool', state: 'RUNNING', tool_name: 'schedule', tool_info: { name: 'schedule' } } }));
+          setTimeout(() => {
+            console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-pool-live', status: 'SUCCESS', response: 'async wakeup done' } }));
+          }, 120);
+        }, 40);
+      });
+    `);
+    let asyncResult = null;
+    const pool = createAgySessionPool({
+      maxSessions: 4, idleTtlMs: 30_000,
+      onAsyncEvent: (ev) => { if (ev.type === 'result') asyncResult = ev.result; },
+    });
+    try {
+      await pool.runTurn({ runKey: 'rk_live', prompt: 'start', cwd: env.workDir, config: { agy: { bin: asyncFakeBin } } });
+      await new Promise((r) => setTimeout(r, 75));
+      assert.equal(pool.isAsyncActive('rk_live'), true);
+      // Calling release while asyncTurn is live must defer (not kill immediately)
+      pool.release('rk_live');
+      assert.equal(pool.has('rk_live'), true, 'release() must defer while asyncTurn is active');
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(asyncResult?.response, 'async wakeup done');
+      assert.equal(pool.has('rk_live'), false, 'deferred release must complete once asyncTurn finishes');
+    } finally {
+      pool.disposeAll({ immediate: true });
+    }
+
+    // INV-ROLLBACK-1: restoreBackupSnapshot preserves +x on .cmd/.sh wrappers and prunes orphaned wrappers
+    if (process.platform !== 'win32') {
+      const fakeRoot = path.join(env.root, 'rollback-root');
+      fs.mkdirSync(path.join(fakeRoot, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(fakeRoot, 'package.json'), '{"name":"p","version":"1.0.0"}\n');
+      fs.writeFileSync(path.join(fakeRoot, 'plugin.json'), '{"name":"p","version":"1.0.0"}\n');
+      fs.writeFileSync(path.join(fakeRoot, 'scripts', 'bridge-daemon.mjs'), 'export const x = 1;\n');
+      const wrapPath = path.join(fakeRoot, 'scripts', 'run-hook.cmd');
+      fs.writeFileSync(wrapPath, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+      const snap = createBackupSnapshot({ reason: 'inv-rb', force: true, pluginRoot: fakeRoot });
+      // Mutate + drop +x + create orphaned .sh
+      fs.writeFileSync(wrapPath, '#!/bin/sh\necho broken\n', { mode: 0o644 });
+      fs.chmodSync(wrapPath, 0o644);
+      const orphanSh = path.join(fakeRoot, 'scripts', 'orphan.sh');
+      fs.writeFileSync(orphanSh, '#!/bin/sh\n', { mode: 0o755 });
+      const rb = restoreBackupSnapshot(snap.snapshot.id, fakeRoot);
+      assert.equal(rb.ok, true);
+      assert.equal((fs.statSync(wrapPath).mode & 0o111) !== 0, true, 'wrapper must retain executable bit after rollback');
+      assert.equal(fs.existsSync(orphanSh), false, 'orphaned .sh wrapper must be pruned on rollback');
+    }
+
+    // INV-NET-1: sendCard sends identical data.uuid across transient network retries
+    {
+      const uuids = [];
+      let calls = 0;
+      const mockClient = {
+        im: {
+          v1: {
+            message: {
+              create: async (req) => {
+                uuids.push(req?.data?.uuid);
+                calls += 1;
+                if (calls === 1) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+                return { code: 0, data: { message_id: 'om_idem_1' } };
+              },
+            },
+          },
+        },
+      };
+      const mid = await sendCard(mockClient, { receiveId: 'oc_1', receiveIdType: 'chat_id', card: buildCard({ title: 'T', markdown: 'hi' }) });
+      assert.equal(mid, 'om_idem_1');
+      assert.equal(uuids.length, 2);
+      assert.ok(uuids[0] && uuids[0] === uuids[1], 'retried sendCard must reuse identical uuid idempotency key');
+    }
+
+    // INV-ENGINE-1: /engine stream-json preserves live ACP turns (activeTurns > 0) instead of calling disposeAll
+    {
+      const { client } = createMockFeishuClient();
+      let disposed = false;
+      const fakeRunner = {
+        getQueueForChat: () => [],
+        totalQueuedCount: () => 0,
+        releasePersistentSession: () => {},
+        acpClient: { getStats: () => ({ running: true, pid: 1234, loadedSessions: 1, activeTurns: 1 }), disposeAll: () => { disposed = true; } },
+      };
+      const ctx = { client, startedAt: Date.now(), bootCodeHash: 'abcd', activeRuns: new Map(), runner: fakeRunner, stopWsForRestart: () => {} };
+      await handleSlashCommand(ctx, { text: '/engine stream-json', chatId: 'oc_eng', openId: 'ou_test_owner', messageId: 'om_e1', sessionKey: 'oc_eng', config: structuredClone(cfg) });
+      assert.equal(disposed, false, '/engine stream-json must NOT kill live ACP turns when activeTurns > 0');
     }
   } finally {
     env.cleanup();
