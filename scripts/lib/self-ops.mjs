@@ -46,7 +46,7 @@ export function computePluginCodeHash(pluginRoot = getPluginRoot()) {
   return hash;
 }
 
-const UNIFIED_PREFLIGHT_CODE = `import fs from 'node:fs'; import { createRequire, isBuiltin } from 'node:module'; import path from 'node:path'; import vm from 'node:vm'; import { pathToFileURL } from 'node:url';
+const UNIFIED_PREFLIGHT_CODE = `import fs from 'node:fs'; import { createRequire, isBuiltin } from 'node:module'; import path from 'node:path'; import vm from 'node:vm'; import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = process.env.FEISHU_PREFLIGHT_ROOT, errors = [];
 const walk = (d) => !fs.existsSync(d) ? [] : fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => { const a = path.join(d, e.name); return e.isDirectory() ? walk(a) : (e.isFile() && e.name.endsWith('.mjs') ? [a] : []); }).sort();
 const mods = new Map(), extNames = new Map(), namedRe = /(?:^|\\n)\\s*import\\s+(?:[A-Za-z_$][\\w$]*\\s*,\\s*)?\\{([^}]*)\\}\\s*from\\s*['"]([^'"]+)['"]/g, dynRe = /\\bimport\\(\\s*['"](\\.[^'"]+)['"]\\s*\\)/g;
@@ -59,7 +59,7 @@ for (const abs of walk(path.join(root, 'scripts'))) {
 if (!errors.length) {
   const req = createRequire(path.join(root, 'package.json')), stubs = new Map();
   const stub = (sp) => stubs.get(sp) || (stubs.set(sp, new vm.SyntheticModule([...(extNames.get(sp) || new Set(['default']))], () => {}, { identifier: 'stub:' + sp })), stubs.get(sp));
-  const linker = (sp, ref) => { if (sp.startsWith('.')) { const hit = mods.get(path.resolve(path.dirname(new URL(ref.identifier).pathname), sp)); if (hit) return hit.mod; throw new Error('Missing relative import target: ' + sp); } if (!isBuiltin(sp)) req.resolve(sp); return stub(sp); };
+  const linker = (sp, ref) => { if (sp.startsWith('.')) { const hit = mods.get(path.resolve(path.dirname(fileURLToPath(ref.identifier)), sp)); if (hit) return hit.mod; throw new Error('Missing relative import target: ' + sp); } if (!isBuiltin(sp)) req.resolve(sp); return stub(sp); };
   for (const { rel, mod } of mods.values()) try { if (mod.status === 'unlinked') await mod.link(linker); } catch (err) { errors.push({ file: rel, stage: 'imports', error: String(err?.message || err).trim().slice(0, 500) }); }
   const pkg = path.join(root, 'package.json');
   if (fs.existsSync(pkg)) {
