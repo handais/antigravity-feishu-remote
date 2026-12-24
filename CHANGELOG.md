@@ -8,6 +8,22 @@ All notable changes to **Feishu Remote (飞书远程控制)** are documented in 
 
 ---
 
+## [1.3.1] - 2026-12-24
+
+### Added / 新增
+- **Style 1 Native `<text_tag>` Pill Footers (`card-primitives.mjs`, `task-runner.mjs`)**: Compact native pill tags for status, context size, quota alerts, duration (`Xm Ys`), and tool count with cleaner metadata lines and HTML-safe escaping.
+- **Model & Reasoning Effort Decoupling (`/models`, `bridge-helpers.mjs`)**: Folds CLI effort-suffixed model entries into concise base models so all available model families (Gemini Neon/Carbon/Helium/Hydrogen, Orchestrator, Claude Opus/Sonnet, GPT) display cleanly without truncation.
+- **Schedule & Multi-Step Streaming UX (`task-runner.mjs`, `agy-session-pool.mjs`, `command-boards.mjs`)**:
+  - Inserts clean horizontal timestamp dividers (`🕒 HH:MM 进展更新`) across long-gap multi-step wakeups; renders friendly `⏰ 等待定时唤醒（已等 Xm Ys）` heartbeats and active `schedule` status items; defers turn timeout while an active `schedule` is pending; adds parallel new-topic guidance on queued cards.
+  - Expanded natural-language async watch routing (`NATURAL_ASYNC_RE`) and unified compact `Xm Ys` duration formatting across `/status`, `/ps`, `/queue`, and schedule boards.
+- **Golden Replay & Card Quality Audit Suite (`tests/card-audit-replay.test.mjs`)**: Replays realistic tool payloads and 23-line `agy models` output across all major Feishu cards to block `[object Object]`, `undefined`/`NaN`, raw `>=60s` seconds, and overcrowded mobile button rows.
+
+### Fixed & Improved / 修复与优化
+- **Tool Summary Cleanliness (`agy-runner.mjs`, `command-boards.mjs`)**: Fixed `call_mcp_tool` nested object / JSON-stringified `Arguments` showing `[object Object]`; prioritizes `toolSummary`, `update_steps` progress, and `ask_question` prompts while suppressing noisy control flags (`format`, `action_speed`, `observe`, etc.).
+- **Caching & Reliability (`agy-runner.mjs`, `desktop-sessions.mjs`, `agy-acp-client.mjs`, `security.mjs`, `slash-commands.mjs`)**: Added 24h Stale-While-Revalidate cache for `listAgyModels`, inode+mtime `TURNS_CACHE` for desktop session transcripts, ACP `session/load` fallback, artifact path allowlist in `security.mjs`, and compact 3-column button rows in `/status`.
+
+---
+
 ## [1.3.0] - 2026-12-19
 
 ### Added / 新增

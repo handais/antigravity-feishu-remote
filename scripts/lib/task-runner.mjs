@@ -7,13 +7,15 @@ import { buildAcpPermissionCard } from './command-guard.mjs';
 import { getGeminiRoot } from './desktop-sessions.mjs';
 import { ASYNC_ORCHESTRATION_TOOLS, createAgySessionPool, isAsyncWorkflowPrompt } from './agy-session-pool.mjs';
 import { addMessageReaction, createStreamingCardSession, removeMessageReaction } from './cardkit-stream.mjs';
-import { enforceTempFullExpiry, getOrCreateChatState, makeSessionKey, recordRecentConversation, resolveEffectiveTimeoutSeconds, sendCardToTarget } from './bridge-helpers.mjs';
+import { enforceTempFullExpiry, formatTimeoutLabel, getOrCreateChatState, makeSessionKey, recordRecentConversation, resolveEffectiveTimeoutSeconds, sendCardToTarget } from './bridge-helpers.mjs';
 import { checkOriginDesktopDrift } from './mobile-handoff.mjs';
 import { detectTurnCommandBoard, formatCompactDuration, getActivePendingSchedule, hasAsyncSessionActivity, hasRunningChildSubagents, readTranscriptCommandTelemetry } from './command-boards.mjs';
 import { readFileTail } from './io-utils.mjs';
 
 export const DEFAULT_CONTEXT_WARN_TOKENS = 200_000;
+export const DEFAULT_CONTEXT_CRITICAL_TOKENS = 500_000;
 const FILE_MODIFY_TOOL_RE = /^(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|apply_patch|notebook_edit)$/i;
+const clampFileBtnLabel = (filePath, max = 16) => { const base = path.basename(String(filePath || '')); if (base.length <= max) return base; const ext = path.extname(base); return ext && ext.length <= 6 && max - ext.length - 1 >= 4 ? `${base.slice(0, max - ext.length - 1)}…${ext}` : `${base.slice(0, max - 1)}…`; };
 const PERMISSION_DENIED_RE = /permission check failed|user denied permission|permission denied to run|requires approval|not allowed in (?:accept-edits|plan) mode|required the ["']?[\w-]+["']? permission|headless mode cannot prompt|auto-denied|permissions\.allow in settings\.json/i;
 const BOARD_STREAM_BTN = { swarm: { label: '🐝 看团队进度', value: { cmd: 'cmd_board', board: 'swarm' } }, goal: { label: '🎯 看目标进度', value: { cmd: 'cmd_board', board: 'goal' } }, schedule: { label: '⏰ 看定时任务', value: { cmd: 'cmd_board', board: 'schedule' } } };
 const BOARD_END_BTNS = {
@@ -31,7 +33,11 @@ export const sanitizeRetryPayload = ({ queueReactionId: _q, ...rest }) => ({ ...
 
 export function resolveStreamingBoardButtons({ promptText = '', conversationId = '' } = {}) {
   const kind = detectTurnCommandBoard(promptText, []).kind;
-  return (kind === 'swarm' || Boolean(conversationId && hasRunningChildSubagents(conversationId))) ? [BOARD_STREAM_BTN.swarm] : (BOARD_STREAM_BTN[kind] ? [BOARD_STREAM_BTN[kind]] : []);
+  if (kind === 'schedule') return [BOARD_STREAM_BTN.schedule];
+  if (kind === 'swarm' || Boolean(conversationId && hasRunningChildSubagents(conversationId))) return [BOARD_STREAM_BTN.swarm];
+  if (BOARD_STREAM_BTN[kind]) return [BOARD_STREAM_BTN[kind]];
+  if (conversationId && getActivePendingSchedule(conversationId)) return [BOARD_STREAM_BTN.schedule];
+  return [];
 }
 
 const extractCommandArg = (tc) => { let a = tc?.args; if (typeof a === 'string') try { a = JSON.parse(a); } catch { a = null; } return String(a?.CommandLine || a?.command || '').replace(/^"|"$/g, '').trim(); };
@@ -71,18 +77,36 @@ export function resolveTurnExecutionOverrides({ promptText = '', chatState = {},
 }
 
 export const formatTokenCount = (n) => { const v = Number(n); return !Number.isFinite(v) || v <= 0 ? '' : v >= 1_000_000 ? `${(v / 1_000_000).toFixed(1)}M` : v >= 1000 ? `${(v / 1000).toFixed(1)}k` : String(Math.round(v)); };
-const extractUsageNums = (u = {}) => ({ input: Number(u.input_tokens ?? u.prompt_tokens ?? u.inputTokens ?? 0) || 0, output: Number(u.output_tokens ?? u.completion_tokens ?? u.outputTokens ?? 0) || 0, cacheRead: Number(u.cache_read_tokens ?? u.cacheReadTokens ?? 0) || 0, total: Number(u.total_tokens ?? u.totalTokens ?? 0) || 0, context: Number(u.context_tokens ?? u.contextTokens ?? 0) || 0 });
-export const createTurnUsageAccumulator = () => ({ input_tokens: 0, output_tokens: 0, total_tokens: 0, steps: 0, _seenSteps: new Set() });
+export const formatTurnDuration = (ms) => { const sec = Math.max(0, Number(ms) || 0) / 1000; return sec >= 60 ? formatCompactDuration(Math.round(sec)) : `${sec.toFixed(1)}s`; };
+const EFFORT_WORD = { xhigh: 'XHigh', high: 'High', medium: 'Medium', low: 'Low', max: 'Max', none: 'None' };
+export function formatShortModelName(rawModel = '') {
+  const s = String(rawModel || '').trim();
+  if (!s || s.toLowerCase() === 'default') return '';
+  const parens = s.match(/^Gemini\s+([A-Za-z0-9._-]+)\s*\(([^)]+)\)$/i);
+  if (parens) return `${parens[1]}-${EFFORT_WORD[parens[2].toLowerCase()] || parens[2]}`;
+  const clean = s.replace(/^models\//i, '');
+  const orch = clean.match(/^gemini-pro-orchestrator(?:-(.+))?$/i);
+  if (orch) { const suf = orch[1] ? orch[1].split('-').map((w) => w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : '').join('-') : ''; return suf ? `Orch-${suf}` : 'Orchestrator'; }
+  const gem = clean.match(/^gemini-(?:\d+(?:\.\d+)?-)?(neon|carbon|helium|hydrogen|argon)(?:-(xhigh|high|medium|low|max|none))?$/i);
+  if (gem) { const base = gem[1][0].toUpperCase() + gem[1].slice(1).toLowerCase(); return gem[2] ? `${base}-${EFFORT_WORD[gem[2].toLowerCase()] || gem[2]}` : base; }
+  const claude = clean.match(/^claude-(opus|sonnet|haiku)-(\d+)[-.](\d+)(?:-(xhigh|high|medium|low|max|none))?$/i);
+  if (claude) { const tier = claude[1][0].toUpperCase() + claude[1].slice(1).toLowerCase(); return `${tier}-${claude[2]}.${claude[3]}${claude[4] ? `-${EFFORT_WORD[claude[4].toLowerCase()] || claude[4]}` : ''}`; }
+  const gpt = clean.match(/^gpt-(.+)$/i);
+  if (gpt) return `GPT-${gpt[1]}`;
+  return clean.length > 24 ? `${clean.slice(0, 23)}…` : clean;
+}
+const extractUsageNums = (u = {}) => ({ input: Number(u.input_tokens ?? u.prompt_tokens ?? u.inputTokens ?? 0) || 0, output: Number(u.output_tokens ?? u.completion_tokens ?? u.outputTokens ?? 0) || 0, cacheRead: Number(u.cache_read_tokens ?? u.cacheReadTokens ?? u.cachedReadTokens ?? 0) || 0, total: Number(u.total_tokens ?? u.totalTokens ?? 0) || 0, context: Number(u.context_tokens ?? u.contextTokens ?? 0) || 0 });
+export const createTurnUsageAccumulator = () => ({ input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0, steps: 0, _seenSteps: new Set() });
 
 export function recordStepUsage(acc, usage, stepIndex = null, { cumulative = false } = {}) {
   if (!acc || !usage || typeof usage !== 'object') return;
-  const { input, output, total: rawT } = extractUsageNums(usage), total = rawT > 0 ? rawT : input + output;
-  if (input <= 0 && output <= 0 && total <= 0) return;
-  if (cumulative) { acc.input_tokens = input; acc.output_tokens = output; acc.total_tokens = total; acc.steps = Math.max(1, acc.steps); return; }
+  const { input, output, cacheRead, total: rawT } = extractUsageNums(usage), total = rawT > 0 ? rawT : input + output;
+  if (input <= 0 && output <= 0 && cacheRead <= 0 && total <= 0) return;
+  if (cumulative) { acc.input_tokens = input; acc.output_tokens = output; acc.cache_read_tokens = cacheRead; acc.total_tokens = total; acc.steps = Math.max(1, acc.steps); return; }
   const hasIdx = stepIndex !== undefined && stepIndex !== null;
   if (hasIdx && acc._seenSteps?.has(stepIndex)) return;
   if (hasIdx) acc._seenSteps?.add(stepIndex);
-  acc.input_tokens += input; acc.output_tokens += output; acc.total_tokens += total; acc.steps += 1;
+  acc.input_tokens += input; acc.output_tokens += output; acc.cache_read_tokens = (acc.cache_read_tokens || 0) + cacheRead; acc.total_tokens += total; acc.steps += 1;
 }
 
 export const getContextTokenCount = (u) => { if (!u || typeof u !== 'object') return 0; const n = extractUsageNums(u); return n.context > 0 ? n.context : Math.max(n.input + n.cacheRead, n.total); };
@@ -90,10 +114,54 @@ export function resolveContextTokenCount({ lastStepUsage = null, transcriptConte
   if (lastStepUsage && typeof lastStepUsage === 'object') { const n = extractUsageNums(lastStepUsage); if (n.context > 0) return n.context; const sc = n.input + n.cacheRead > 0 ? n.input + n.cacheRead : n.total; if (sc > 0) return sc; }
   return Number(transcriptContextTokens) || getContextTokenCount(resultUsage);
 }
-export const formatLargeContextWarning = (u, { threshold = DEFAULT_CONTEXT_WARN_TOKENS } = {}) => { const c = typeof u === 'number' ? u : getContextTokenCount(u); return Number.isFinite(c) && c >= threshold ? `📦 上下文 ${formatTokenCount(c)}（建议 /compact）` : ''; };
+export const formatLargeContextWarning = (u, { threshold = DEFAULT_CONTEXT_WARN_TOKENS, criticalThreshold = DEFAULT_CONTEXT_CRITICAL_TOKENS } = {}) => { const c = typeof u === 'number' ? u : getContextTokenCount(u); return Number.isFinite(c) && c >= threshold ? `${c >= criticalThreshold ? '⚠️' : '📦'} 上下文 ${formatTokenCount(c)}` : ''; };
 export function formatUsageSummary(u) { if (!u || typeof u !== 'object') return ''; const { input, output, total: rt } = extractUsageNums(u), t = rt || input + output; return !Number.isFinite(t) || t <= 0 ? '' : input > 0 && output > 0 ? `Token ${formatTokenCount(t)} (${formatTokenCount(input)}→${formatTokenCount(output)})` : `Token ${formatTokenCount(t)}`; }
+export function formatCompactTurnUsage(u, { contextTokens = 0, hasContextPill = false } = {}) {
+  if (!u || typeof u !== 'object') return '';
+  const { input, output, cacheRead, total: rt } = extractUsageNums(u), total = rt || input + output;
+  if (input <= 0 && output <= 0 && total <= 0) return '';
+  let cachePct = 0;
+  if (cacheRead > 0) {
+    const inputIncludesCache = rt > 0 && Math.abs(rt - (input + output)) <= Math.max(10, rt * 0.02) && input >= cacheRead;
+    const denom = inputIncludesCache ? input : (input + cacheRead);
+    if (denom > 0) cachePct = Math.min(100, Math.round((cacheRead / denom) * 100));
+  }
+  const cacheNote = cachePct >= 50 ? ` (缓存${cachePct}%)` : '';
+  if (hasContextPill) {
+    if (output > 0 && cachePct >= 50) return `出${formatTokenCount(output)}${cacheNote}`;
+    if (output > 0 && input > 0 && contextTokens > 0 && input < contextTokens * 0.5) return `${formatTokenCount(input)}→${formatTokenCount(output)}`;
+    if (output > 0) return `出${formatTokenCount(output)}`;
+    return '';
+  }
+  if (input > 0 && output > 0) return `${formatTokenCount(input)}→${formatTokenCount(output)}${cacheNote}`;
+  if (output > 0) return `出${formatTokenCount(output)}${cacheNote}`;
+  return total > 0 ? `Token ${formatTokenCount(total)}` : '';
+}
+export function buildTurnFooter({ elapsedMs = 0, toolsCount = 0, usage = null, contextTokens = 0, suppressContext = false, quotaWarning = '', engine = '', isParked = false, isAsyncKeepalive = false, keepaliveReason = '', aborted = false, model = '', effort = '', effortFallback = false, modeText = '', extraNotes = [], cwd = '', conversationId = '' } = {}) {
+  const tags = [];
+  if (!aborted) {
+    if (isAsyncKeepalive) tags.push({ color: 'green', text: keepaliveReason === 'subagent' ? '🟢 保活(子代理)' : keepaliveReason === 'schedule' ? '🟢 保活(定时)' : '🟢 后台保活中' });
+    else if (engine === 'acp') tags.push({ color: 'blue', text: '⚡ ACP' });
+    else if (isParked) tags.push({ color: 'wathet', text: '⚡ 热池' });
+  }
+  const ctxText = suppressContext ? '' : formatLargeContextWarning(contextTokens);
+  const hasContextPill = Boolean(ctxText);
+  if (hasContextPill) tags.push({ color: contextTokens >= DEFAULT_CONTEXT_CRITICAL_TOKENS ? 'red' : 'orange', text: ctxText });
+  if (quotaWarning) tags.push({ color: String(quotaWarning).startsWith('🚨') ? 'red' : 'orange', text: quotaWarning });
+  tags.push({ color: 'neutral', text: `⏱️ ${formatTurnDuration(elapsedMs)}` });
+  if (toolsCount > 0) tags.push({ color: 'neutral', text: `🔧 ${toolsCount}次` });
+
+  const shortModel = formatShortModelName(model);
+  const effortSuffixRe = effort ? new RegExp(`-${effort}$`, 'i') : null;
+  const effortMeta = effort ? (shortModel && effortSuffixRe?.test(shortModel) ? '' : `强度 ${effort}`) : (effortFallback ? '强度 default(不支持已自动回退)' : '');
+  const usageMeta = formatCompactTurnUsage(usage, { contextTokens, hasContextPill });
+  const dirLabel = cwd ? (path.basename(cwd) || cwd) : '';
+  const convLabel = conversationId ? String(conversationId).slice(0, 8) : '';
+  const meta = [shortModel, effortMeta, modeText, usageMeta, ...(Array.isArray(extraNotes) ? extraNotes : []), dirLabel, convLabel].filter(Boolean).join(' · ');
+  return { tags, meta };
+}
 export const isTransientStartupRace = (r) => Boolean(r && !r.aborted && !r.conversationId && (isExplicitFailureStatus(r.status) || r.exitCode !== 0) && /failed to start conversation|initialized by another opener|empty conversation id/i.test(`${r.stderr || ''}\n${r.finishedReason || ''}\n${r.response || ''}`));
-export const isConversationNotFoundError = (r, reqId = '') => Boolean(reqId && r && !r.aborted && (isExplicitFailureStatus(r.status) || r.exitCode !== 0) && /(?:conversation|session|trajectory)\s+(?:["'`]?[^\s"'`]+["'`]?\s+)?(?:not\s+found|does\s+not\s+exist)|unknown\s+(?:conversation|session)/i.test(`${r.stderr || ''}\n${r.error || ''}\n${r.finishedReason || ''}\n${r.response || ''}`));
+export const isConversationNotFoundError = (r, reqId = '') => Boolean(reqId && r && !r.aborted && (isExplicitFailureStatus(r.status) || r.exitCode !== 0) && /(?:conversation|session|trajectory)\s+(?:["'`]?[^\s"'`]+["'`]?\s+)?(?:not\s+found|does\s+not\s+exist)|unknown\s+(?:conversation|session)|failed\s+to\s+(?:read|load|resume)\s+(?:conversation|session)\b/i.test(`${r.stderr || ''}\n${r.error || ''}\n${r.finishedReason || ''}\n${r.response || ''}`));
 
 export function formatTurnHeartbeatText({ startedAt = 0, lastEventAt = 0, toolEntries = [], transcriptTelemetry = null, now = Date.now(), minSilenceMs = 15_000 } = {}) {
   if (!startedAt) return '';
@@ -106,10 +174,14 @@ export function formatTurnHeartbeatText({ startedAt = 0, lastEventAt = 0, toolEn
     const ctxTag = Number(transcriptTelemetry.lastContextTokens || 0) >= DEFAULT_CONTEXT_WARN_TOKENS ? `📦 上下文 ${formatTokenCount(transcriptTelemetry.lastContextTokens)}` : '';
     const steps = Array.isArray(transcriptTelemetry.steps) ? transcriptTelemetry.steps : [], inProg = steps.find((s) => s.status === 'in_progress');
     const prog = steps.length ? `\n📋 进度 ${steps.filter((s) => s.status === 'done').length}/${steps.length}${inProg ? ` · ${inProg.title.slice(0, 42)}` : ''}` : '';
-    return diskSec >= 180 ? `⏱️ 已运行 ${elapsed} · ⚠️ 后台已静默 ${formatCompactDuration(diskSec)}${stepTag ? `（${stepTag}）` : ''}${prog}` : `⏱️ 已运行 ${elapsed} · 🟢 后台推进中（${[`${diskSec}s 前`, stepTag, toolTag, ctxTag].filter(Boolean).join(' · ')}）${prog}`;
+    return diskSec >= 180 ? `⏱️ 已运行 ${elapsed} · ⚠️ 后台已静默 ${formatCompactDuration(diskSec)}${stepTag ? `（${stepTag}）` : ''}${prog}` : `⏱️ 已运行 ${elapsed} · 🟢 后台推进中（${[`${formatCompactDuration(diskSec)} 前`, stepTag, toolTag, ctxTag].filter(Boolean).join(' · ')}）${prog}`;
   }
   const activeTool = (Array.isArray(toolEntries) ? toolEntries : []).findLast((e) => e && !e.done && !e.daemon);
-  if (activeTool) return `⏱️ 已运行 ${elapsed} · 🔧 \`${activeTool.toolName}\` 执行中（${Math.max(1, Math.floor((now - (activeTool.startedAt || lastEventAt || startedAt)) / 1000))}s）`;
+  if (activeTool) {
+    const toolSec = Math.max(1, Math.floor((now - (activeTool.startedAt || lastEventAt || startedAt)) / 1000));
+    if (String(activeTool.toolName || '').toLowerCase() === 'schedule') return `⏱️ 已运行 ${elapsed} · ⏰ 等待定时唤醒（已等 ${formatCompactDuration(toolSec)}）`;
+    return `⏱️ 已运行 ${elapsed} · 🔧 \`${activeTool.toolName}\` 执行中（${toolSec >= 60 ? formatCompactDuration(toolSec) : `${toolSec}s`}）`;
+  }
   return silentSec >= 180 ? `⏱️ 已运行 ${elapsed} · ⚠️ 已静默 ${formatCompactDuration(silentSec)}（长推理或等待响应中）` : `⏱️ 已运行 ${elapsed} · 🧠 模型思考中（距上次活动 ${formatCompactDuration(silentSec)}）`;
 }
 
@@ -119,7 +191,13 @@ export function formatToolStatusMarkdown({ cwd, mode, modeBadge = '', effort = '
   const useT = Array.isArray(transcriptTools) && transcriptTools.length > 0;
   let display = Array.isArray(toolEntries) ? toolEntries.slice(-6) : [];
   if (useT) { const ad = (Array.isArray(toolEntries) ? toolEntries : []).findLast((e) => e?.daemon && !e.done); display = ad && !transcriptTools.some((e) => e?.daemon) ? [ad, ...transcriptTools.slice(-5)] : transcriptTools.slice(-6); }
-  if (display.length) lines.push('', useT ? '**执行步骤（本地实时同步）：**' : '**执行步骤：**', ...display.map((e) => `- ${e.failed ? '❌' : e.done ? '✅' : e.daemon ? '⚙️' : '🔧'} \`${e.toolName}\`${e.summary ? ` \`${String(e.summary).replace(/\s+/g, ' ').replace(/`/g, "'").trim()}\`` : ''}${e.done ? ` (${e.durationSeconds ? `${e.durationSeconds.toFixed(1)}s` : 'done'})` : e.daemon ? ' (后台常驻)' : '...'}`));
+  if (display.length) lines.push('', useT ? '**执行步骤（本地实时同步）：**' : '**执行步骤：**', ...display.map((e) => {
+    const isSched = String(e.toolName || '').toLowerCase() === 'schedule';
+    const icon = e.failed ? '❌' : e.done ? '✅' : e.daemon ? '⚙️' : isSched ? '⏰' : '🔧';
+    const dur = e.durationSeconds ? (e.durationSeconds >= 60 ? formatCompactDuration(Math.round(e.durationSeconds)) : `${e.durationSeconds.toFixed(1)}s`) : 'done';
+    const tail = e.done ? ` (${dur})` : e.daemon ? ' (后台常驻)' : isSched ? ' (定时等待中)' : '...';
+    return `- ${icon} \`${e.toolName}\`${e.summary ? ` \`${String(e.summary).replace(/\s+/g, ' ').replace(/`/g, "'").trim()}\`` : ''}${tail}`;
+  }));
   return lines.join('\n');
 }
 
@@ -127,8 +205,18 @@ const getMaxConcurrent = (cfg) => { const n = Number(cfg?.agy?.maxConcurrentRuns
 const recordLastTask = (map, k, p) => { if (!map || !k) return; map.delete(k); while (map.size >= 200) map.delete(map.keys().next().value); map.set(k, p); };
 const fmtErrBody = (resp, detail) => (resp ? `${resp}\n\n---\n**错误信息：**\n\`\`\`\n${detail}\n\`\`\`` : `\`\`\`\n${detail}\n\`\`\``);
 
+export function formatStreamStepSeparator({ prevText = '', gapMs = 0, now = Date.now(), dividerGapMs = 30_000 } = {}) {
+  const base = String(prevText || '').replace(/[\r\n]+$/, '');
+  if (!base.trim()) return { text: String(prevText || ''), insertedTimeDivider: false };
+  if (Number(gapMs) >= Number(dividerGapMs)) {
+    const d = new Date(now), hh = String(d.getHours()).padStart(2, '0'), mm = String(d.getMinutes()).padStart(2, '0');
+    return { text: `${base}\n\n---\n🕒 **${hh}:${mm} 进展更新**\n\n`, insertedTimeDivider: true };
+  }
+  return { text: `${base}\n\n`, insertedTimeDivider: false };
+}
+
 function createTurnStreamTracker({ getSession, getConvId, getStatusMeta, heartbeatIntervalMs, onActivity }) {
-  const state = { toolEntries: [], modifiedFilesSet: new Set(), liveText: '', lastTextStepIndex: null, lastStepUsage: null, turnUsage: createTurnUsageAccumulator(), streamFallbackSynced: false, startedAt: Date.now(), lastEventAt: Date.now(), heartbeatTimer: null };
+  const state = { toolEntries: [], modifiedFilesSet: new Set(), liveText: '', lastTextStepIndex: null, lastTextAt: 0, hasTimeDivider: false, lastStepUsage: null, turnUsage: createTurnUsageAccumulator(), streamFallbackSynced: false, startedAt: Date.now(), lastEventAt: Date.now(), heartbeatTimer: null };
   const clearHeartbeat = () => { if (state.heartbeatTimer) { clearInterval(state.heartbeatTimer); state.heartbeatTimer = null; } };
   const refreshStatus = (now = Date.now()) => {
     const sess = getSession(); if (!sess) return;
@@ -138,13 +226,14 @@ function createTurnStreamTracker({ getSession, getConvId, getStatusMeta, heartbe
     sess.updateStatus(formatToolStatusMarkdown({ ...getStatusMeta(), heartbeatText: formatTurnHeartbeatText({ startedAt: state.startedAt, lastEventAt: state.lastEventAt, toolEntries: state.toolEntries, transcriptTelemetry: tel, now, minSilenceMs: heartbeatIntervalMs }), toolEntries: state.toolEntries, transcriptTools: isFb ? (tel.recentTools || []) : [] }));
   };
   const startHeartbeat = () => { clearHeartbeat(); if (Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0) { state.heartbeatTimer = setInterval(() => { const now = Date.now(); if (now - state.lastEventAt >= heartbeatIntervalMs) refreshStatus(now); }, heartbeatIntervalMs); state.heartbeatTimer.unref?.(); } };
-  const resetAttempt = () => { state.liveText = ''; state.lastTextStepIndex = null; state.lastStepUsage = null; state.turnUsage = createTurnUsageAccumulator(); state.streamFallbackSynced = false; state.toolEntries.length = 0; state.modifiedFilesSet.clear(); };
+  const resetAttempt = () => { state.liveText = ''; state.lastTextStepIndex = null; state.lastTextAt = 0; state.hasTimeDivider = false; state.lastStepUsage = null; state.turnUsage = createTurnUsageAccumulator(); state.streamFallbackSynced = false; state.toolEntries.length = 0; state.modifiedFilesSet.clear(); };
   const ingestEvent = (evt) => {
     state.lastEventAt = Date.now(); onActivity?.(evt, state.lastEventAt);
     if (evt.kind !== 'result' && evt.usage && typeof evt.usage === 'object') { state.lastStepUsage = evt.usage; recordStepUsage(state.turnUsage, evt.usage, evt.stepIndex, { cumulative: Boolean(evt.cumulativeUsage) }); }
     if (evt.kind === 'tool_start') {
       const mod = extractModifiedFilePath(evt.toolName, evt.parameters, getStatusMeta().cwd); if (mod) state.modifiedFilesSet.add(mod);
       state.toolEntries.push({ stepIndex: evt.stepIndex, toolName: evt.toolName, summary: evt.summary || '', done: false, daemon: isDaemonToolParams(evt.parameters), startedAt: state.lastEventAt, durationSeconds: null });
+      if (String(evt.toolName || '').toLowerCase() === 'schedule' && !state.liveText.trim()) getSession()?.updateStream('_⏰ 正在等待定时任务唤醒，到点后将自动继续执行..._');
       refreshStatus(state.lastEventAt);
     } else if (evt.kind === 'tool_args') {
       const mod = extractModifiedFilePath(evt.toolName, evt.parameters, getStatusMeta().cwd); if (mod) state.modifiedFilesSet.add(mod);
@@ -158,8 +247,13 @@ function createTurnStreamTracker({ getSession, getConvId, getStatusMeta, heartbe
       if (String(evt.state || '').toUpperCase() === 'DONE' && !state.liveText.trim()) getSession()?.updateStream('✅ 原生 Checkpoint 已生成，正在完成收尾...');
       refreshStatus(state.lastEventAt);
     } else if (evt.kind === 'text_delta') {
-      if (state.lastTextStepIndex !== null && evt.stepIndex !== state.lastTextStepIndex && state.liveText.trim() && !state.liveText.endsWith('\n')) state.liveText += '\n\n';
-      state.lastTextStepIndex = evt.stepIndex; state.liveText += evt.textDelta; getSession()?.updateStream(state.liveText);
+      if (state.lastTextStepIndex !== null && evt.stepIndex !== state.lastTextStepIndex && state.liveText.trim()) {
+        const gapMs = state.lastTextAt > 0 ? state.lastEventAt - state.lastTextAt : 0;
+        const sep = formatStreamStepSeparator({ prevText: state.liveText, gapMs, now: state.lastEventAt });
+        state.liveText = sep.text;
+        if (sep.insertedTimeDivider) state.hasTimeDivider = true;
+      }
+      state.lastTextStepIndex = evt.stepIndex; state.lastTextAt = state.lastEventAt; state.liveText += evt.textDelta; getSession()?.updateStream(state.liveText);
     }
   };
   return { state, clearHeartbeat, refreshStatus, startHeartbeat, resetAttempt, ingestEvent };
@@ -178,9 +272,13 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
     return msgId || '';
   };
   const computeTurnWarnings = ({ ts, convId, resultUsage, model, suppressContext = false }) => {
-    const usageText = formatUsageSummary(ts.turnUsage.steps > 0 ? ts.turnUsage : resultUsage), quotaWarning = usageTracker?.getLowQuotaFooterWarning?.({ model }) || '';
-    const trCtx = !suppressContext && !ts.lastStepUsage && convId ? readTranscriptCommandTelemetry(convId, { maxTailBytes: 512 * 1024 }).lastContextTokens : 0;
-    return { usageText, quotaWarning, contextWarning: suppressContext ? '' : formatLargeContextWarning(resolveContextTokenCount({ lastStepUsage: ts.lastStepUsage, transcriptContextTokens: trCtx, resultUsage })) };
+    const effectiveUsage = ts.turnUsage.steps > 0 ? ts.turnUsage : resultUsage;
+    const trTel = convId && (!model || (!suppressContext && !ts.lastStepUsage)) ? readTranscriptCommandTelemetry(convId, { maxTailBytes: 512 * 1024 }) : null;
+    const resolvedModel = model || trTel?.lastModel || '';
+    const quotaWarning = usageTracker?.getLowQuotaFooterWarning?.({ model: resolvedModel }) || '';
+    const trCtx = !suppressContext && !ts.lastStepUsage ? Number(trTel?.lastContextTokens || 0) : 0;
+    const contextTokens = suppressContext ? 0 : resolveContextTokenCount({ lastStepUsage: ts.lastStepUsage, transcriptContextTokens: trCtx, resultUsage });
+    return { effectiveUsage, resolvedModel, quotaWarning, contextTokens, contextWarning: suppressContext ? '' : formatLargeContextWarning(contextTokens) };
   };
 
   const drainNextQueuedRun = (preferredKey, config) => {
@@ -222,12 +320,17 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
           const boardKind = detectTurnCommandBoard('', result.toolsUsed).kind || (convId && hasRunningChildSubagents(convId) ? 'swarm' : '') || String(sessionPool.getMeta(runKey)?.lastAsyncBoardKind || '');
           const isSched = boardKind === 'schedule', usedSched = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) => String(t || '').toLowerCase() === 'schedule');
           const pendingSched = !isFailed && convId ? getActivePendingSchedule(convId) : null, stillWaitSched = !isFailed && sessionPool.has(runKey) && (usedSched || Boolean(pendingSched));
-          const hasSubs = !isFailed && Boolean(convId && hasRunningChildSubagents(convId)), stillBg = hasSubs || stillWaitSched, isParked = sessionPool.has(runKey);
+          const hasSubs = !isFailed && Boolean(convId && hasRunningChildSubagents(convId)), stillBg = hasSubs || stillWaitSched;
+          if (!isFailed && !stillBg && String(cfg?.agy?.engine || 'acp').trim().toLowerCase() === 'acp' && acpClient.isRunning?.()) {
+            updateState((s) => { if (s?.chats?.[runKey]) getOrCreateChatState(s, runKey, cfg).persistentSession = false; });
+            sessionPool.release(runKey);
+          }
+          const isParked = sessionPool.has(runKey), showKeepalive = Boolean(isParked && stillBg);
           const body = isFailed ? fmtErrBody(result.response, result.stderr || result.error || result.finishedReason || `exit code ${result.exitCode}`) : (result.response || ts.liveText.trim() || (isSched ? '_（定时任务已触发，无附加文本输出）_' : '_（后台协作唤醒完成，无附加文本输出）_'));
-          const { usageText, quotaWarning, contextWarning } = computeTurnWarnings({ ts, convId, resultUsage: result.usage, model: entry?.signature?.model || cfg?.agy?.defaultModel || '' });
-          const footer = [`耗时 ${((Date.now() - ts.startedAt) / 1000).toFixed(1)}s`, result.toolsUsed?.length && `工具 ${result.toolsUsed.length} 次`, usageText, quotaWarning, contextWarning, isParked && '🟢 后台保活中', result.conversationId && `会话 ${result.conversationId.slice(0, 8)}`].filter(Boolean).join(' · ');
-          const buttons = [...(boardKind === 'swarm' ? [{ label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } }] : []), ...(boardKind === 'schedule' ? [{ label: '⏰ 定时看板', value: { cmd: 'cmd_board', board: 'schedule' } }] : []), ...(contextWarning && !isFailed && !stillBg ? [{ label: '🗜️ 压缩上下文', value: { cmd: 'run_agy_cmd', arg: '/compact' } }] : []), ...(isParked ? [{ label: '🔌 释放保活', value: { cmd: 'stop_keepalive' } }] : []), { label: '⚙️ 控制面板', value: { cmd: 'panel' } }];
-          const title = isFailed ? (isSched ? '❌ 定时任务执行异常' : '❌ 后台协作异常') : stillWaitSched ? (pendingSched?.kind === 'timer' && pendingSched.remainingSeconds > 0 ? `⏰ 定时等待中（约 ${pendingSched.remainingSeconds}s 后继续）` : pendingSched?.kind === 'cron' && pendingSched.cronExpression ? `⏰ 定时任务运行中（${pendingSched.cronExpression}）` : '⏰ 定时任务等待中（保活中）') : hasSubs ? '🔄 后台协作新进展（进行中）' : isSched ? '⏰ 定时任务已触发' : '✅ 后台协作新进展（已完成）';
+          const { effectiveUsage, resolvedModel, quotaWarning, contextTokens, contextWarning } = computeTurnWarnings({ ts, convId, resultUsage: result.usage, model: entry?.signature?.model || cfg?.agy?.defaultModel || '' });
+          const footer = buildTurnFooter({ elapsedMs: Date.now() - ts.startedAt, toolsCount: result.toolsUsed?.length || 0, usage: effectiveUsage, contextTokens, quotaWarning, isParked, isAsyncKeepalive: showKeepalive, keepaliveReason: hasSubs ? 'subagent' : stillWaitSched ? 'schedule' : '', model: resolvedModel, effort: entry?.signature?.effort || '', modeText: entry?.signature?.mode || '', cwd: entry?.signature?.cwd || '', conversationId: result.conversationId || convId });
+          const buttons = [...(boardKind === 'swarm' ? [{ label: '🐝 Swarm 看板', value: { cmd: 'cmd_board', board: 'swarm' } }] : []), ...(boardKind === 'schedule' ? [{ label: '⏰ 定时看板', value: { cmd: 'cmd_board', board: 'schedule' } }] : []), ...(contextWarning && !isFailed && !stillBg ? [{ label: '🗜️ 压缩上下文', value: { cmd: 'run_agy_cmd', arg: '/compact' } }] : []), ...(showKeepalive ? [{ label: '🔌 释放保活', value: { cmd: 'stop_keepalive' } }] : []), { label: '⚙️ 控制面板', value: { cmd: 'panel' } }];
+          const title = isFailed ? (isSched ? '❌ 定时任务执行异常' : '❌ 后台协作异常') : stillWaitSched ? (pendingSched?.kind === 'timer' && pendingSched.remainingSeconds > 0 ? `⏰ 定时等待中（约 ${formatCompactDuration(pendingSched.remainingSeconds)} 后继续）` : pendingSched?.kind === 'cron' && pendingSched.cronExpression ? `⏰ 定时任务运行中（${pendingSched.cronExpression}）` : '⏰ 定时任务等待中（保活中）') : hasSubs ? '🔄 后台协作新进展（进行中）' : isSched ? '⏰ 定时任务已触发' : '✅ 后台协作新进展（已完成）';
           const sentIds = st.session ? await st.session.finish({ title, template: isFailed ? 'red' : stillBg ? 'wathet' : 'green', markdown: body, footer, buttonRows: chunkButtons(buttons, 3), chatId, openId, replyTargetMessageId: threadRootId, replyInThread }) : [];
           recordSentThreads(sentIds, { runKey, threadRootId, chatId });
           const lm = sessionPool.getMeta(runKey), pMsg = String(lm.pendingUserMessageId || meta.pendingUserMessageId || ''), pRx = String(lm.pendingReactionId || meta.pendingReactionId || '');
@@ -278,10 +381,16 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       let actualEffort = chatState.effort || config?.agy?.defaultEffort || '', effortFallback = false;
       const getStatusMeta = () => ({ cwd: chatState.cwd, mode: effectiveMode, modeBadge, effort: actualEffort, isTempFull, remainMin, attachmentNote: !isCompact && pendingHandoff?.title ? `${attachmentNote ? `${attachmentNote} · ` : ''}${pendingHandoff.source === 'compact' ? '已注入压缩上下文摘要' : '已注入电脑端上下文'}（${pendingHandoff.title.slice(0, 20)}）` : attachmentNote });
 
-      const isAsync = Boolean(chatState.persistentSession || isAsyncWorkflowPrompt(text) || hasAsyncSessionActivity(chatState.conversationId));
+      const hasLiveAsync = hasAsyncSessionActivity(chatState.conversationId);
+      if (chatState.persistentSession && !sessionPool.has(runKey) && !isAsyncWorkflowPrompt(text) && !hasLiveAsync) {
+        chatState.persistentSession = false;
+        updateState((s) => { const lc = getOrCreateChatState(s, runKey, config); if (Number(lc.sessionGeneration || 0) === startGen) lc.persistentSession = false; });
+      }
+      const isAsync = Boolean(chatState.persistentSession || isAsyncWorkflowPrompt(text) || hasLiveAsync);
       const turnAddDirs = Array.isArray(chatState.addDirs) ? chatState.addDirs : [], turnSettings = chatState.sessionSettings || config?.agy?.sessionSettings || null;
       const hasSettings = Boolean(turnSettings && (typeof turnSettings === 'string' ? turnSettings.trim() : Object.keys(turnSettings).length > 0));
-      let useAcp = String(config?.agy?.engine || 'acp').trim().toLowerCase() === 'acp' && !isAsync && !hasSettings && !sessionPool.has(runKey);
+      const wantsAcp = String(config?.agy?.engine || 'acp').trim().toLowerCase() === 'acp';
+      let useAcp = wantsAcp && !isAsync && !hasSettings && !sessionPool.has(runKey);
       const usePersistent = !isCompact && Boolean(config?.agy?.warmSessionPool !== false || sessionPool.has(runKey) || isAsync);
 
       streamSession = await createStreamingCardSession(client, { messageId, replyTargetMessageId: replyTarget, replyInThread, chatId, openId, title: isCompact ? '🗜️ Antigravity 正在压缩上下文...' : '⏳ Antigravity 正在处理...', template: 'blue', initialStatus: formatToolStatusMarkdown({ ...getStatusMeta(), toolEntries: [] }), initialStream: isCompact ? '_正在调用 Antigravity 官方 `/compact` 生成原生 Checkpoint..._' : '_正在等待模型响应..._', footer: '点下方按钮或发送 /stop 可中止', stopButton: true, extraButtons: isCompact ? [] : resolveStreamingBoardButtons({ promptText: text, conversationId: chatState.conversationId }) });
@@ -293,7 +402,10 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
           activeRunEntry.lastEventAt = ts;
           if (evt.kind === 'init' && evt.conversationId) { activeRunEntry.conversationId = evt.conversationId; if (useAcp && !chatState.conversationId) updateState((f) => { const t = getOrCreateChatState(f, runKey, config); if (!t.conversationId && Number(t.sessionGeneration || 0) === startGen) t.conversationId = evt.conversationId; }); }
           else if (evt.kind === 'step_update' && evt.stepType === 'checkpoint') activeRunEntry.lastActivityLabel = '🗜️ 生成 Checkpoint';
-          else if (evt.kind === 'tool_start') activeRunEntry.lastActivityLabel = isDaemonToolParams(evt.parameters) ? `⚙️ ${evt.toolName}(后台)` : `🔧 ${evt.toolName}`;
+          else if (evt.kind === 'tool_start') {
+            if (String(evt.toolName || '').toLowerCase() === 'schedule') activeRunEntry.hasSchedule = true;
+            activeRunEntry.lastActivityLabel = isDaemonToolParams(evt.parameters) ? `⚙️ ${evt.toolName}(后台)` : `🔧 ${evt.toolName}`;
+          }
           else if (evt.kind === 'tool_done' || evt.kind === 'tool_error') activeRunEntry.lastActivityLabel = `${evt.kind === 'tool_error' ? '❌' : '✅'} ${evt.toolName}`;
           else if (evt.kind === 'text_delta') activeRunEntry.lastActivityLabel = '✍️ 输出中';
         },
@@ -339,6 +451,14 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       const ts = tracker.state, modifiedFiles = [...ts.modifiedFilesSet].slice(0, 12);
       const drift = chatState.originDesktopSession?.id ? checkOriginDesktopDrift(chatState.originDesktopSession) : { drifted: false, running: false, detail: null, newSteps: 0 };
       const usedAsyncTools = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) => ASYNC_ORCHESTRATION_TOOLS.has(String(t || '').toLowerCase()));
+      const usedSubTools = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) => ['send_message', 'invoke_subagent', 'swarm', 'run_workflow'].includes(String(t || '').toLowerCase()));
+      const usedSchedTools = Array.isArray(result.toolsUsed) && result.toolsUsed.some((t) => String(t || '').toLowerCase() === 'schedule');
+      const isHardFailed = isExplicitFailureStatus(result.status) || result.exitCode !== 0;
+      const preConvId = result.conversationId || chatState.conversationId || '';
+      const hasSubsNow = !result.aborted && !isHardFailed && Boolean(preConvId && hasRunningChildSubagents(preConvId));
+      const pendingSchedNow = !result.aborted && !isHardFailed && preConvId ? getActivePendingSchedule(preConvId) : null;
+      const isExplicitAsyncSlash = /^\/(?:teamwork|swarm|schedule)(?:\s|$)/i.test(cleanedSlash);
+      const stillNeedsKeepalive = Boolean(!result.aborted && !isHardFailed && (usedAsyncTools || hasSubsNow || pendingSchedNow));
 
       let freshChat = { ...chatState }, genChanged = false;
       updateState((f) => {
@@ -350,42 +470,60 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
           if (result.conversationId) t.conversationId = result.conversationId;
           if (modifiedFiles.length) t.lastTurnArtifacts = { conversationId: result.conversationId || t.conversationId || '', cwd: t.cwd, files: modifiedFiles, updatedAt: Date.now() };
           if (drift.drifted && drift.detail && t.originDesktopSession) { t.originDesktopSession.lastNotifiedModifiedMs = Math.max(Number(t.originDesktopSession.lastNotifiedModifiedMs || 0), Number(drift.detail.lastModifiedMs || 0)); t.originDesktopSession.lastNotifiedStepCount = Math.max(Number(t.originDesktopSession.lastNotifiedStepCount || 0), Number(drift.detail.stepCount || 0)); }
-          if ((usedAsyncTools || isAsyncWorkflowPrompt(text)) && !t.persistentSession) t.persistentSession = true;
+          if (stillNeedsKeepalive || isExplicitAsyncSlash) t.persistentSession = true;
+          else if (!result.aborted && !isHardFailed && t.persistentSession) t.persistentSession = false;
         }
         freshChat = { ...t };
       });
 
       const finalConvId = genChanged ? (result.conversationId || '') : (result.conversationId || freshChat.conversationId || '');
-      const hasSubs = !result.aborted && Boolean(finalConvId && hasRunningChildSubagents(finalConvId)), isHardFailed = isExplicitFailureStatus(result.status) || result.exitCode !== 0;
-      if (result.engine === 'acp' && !result.aborted && !isHardFailed && (usedAsyncTools || hasSubs) && finalConvId && !sessionPool.has(runKey)) {
+      const hasSubs = !result.aborted && !isHardFailed && Boolean(finalConvId && (finalConvId === preConvId ? hasSubsNow : hasRunningChildSubagents(finalConvId)));
+      const pendingSched = !result.aborted && !isHardFailed && finalConvId ? (finalConvId === preConvId ? pendingSchedNow : getActivePendingSchedule(finalConvId)) : null;
+      if (result.engine === 'acp' && !result.aborted && !isHardFailed && (usedAsyncTools || hasSubs || pendingSched) && finalConvId && !sessionPool.has(runKey)) {
         await acpClient.closeSession(finalConvId).catch(() => {});
         sessionPool.attachKeepalive({ runKey, cwd: freshChat.cwd, conversationId: finalConvId, mode: effectiveMode, model: freshChat.model, effort: actualEffort, addDirs: turnAddDirs, settings: turnSettings, config: effCfg, bridgeMeta, meta: { chatId, openId, sessionKey: runKey, threadRootId, replyInThread, config: effCfg } });
       }
-      if (overrides.goalAutoFull && !usedAsyncTools && !hasSubs && !freshChat.persistentSession) sessionPool.release(runKey);
+      if (overrides.goalAutoFull && !usedAsyncTools && !hasSubs && !pendingSched && !freshChat.persistentSession) sessionPool.release(runKey);
+      else if (!stillNeedsKeepalive && !isExplicitAsyncSlash && !result.aborted && !isHardFailed && wantsAcp && acpClient.isRunning?.() && sessionPool.has(runKey)) sessionPool.release(runKey);
 
-      const isParked = sessionPool.has(runKey), isAsyncKeepalive = Boolean(isParked && !result.aborted && (usedAsyncTools || isAsync || freshChat.persistentSession));
+      const isParked = sessionPool.has(runKey), isAsyncKeepalive = Boolean(isParked && !result.aborted && (stillNeedsKeepalive || freshChat.persistentSession));
+      const keepaliveReason = hasSubs || usedSubTools ? 'subagent' : (pendingSched || usedSchedTools ? 'schedule' : '');
       const compactedOk = Boolean(isCompact && !result.aborted && !isHardFailed && (result.compacted || !result.response));
-      const { usageText, quotaWarning, contextWarning } = computeTurnWarnings({ ts, convId: finalConvId, resultUsage: result.usage, model: freshChat.model || config?.agy?.defaultModel || '', suppressContext: compactedOk });
-      const footer = [
-        `耗时 ${Math.max(0, (Date.now() - runStartedAt) / 1000).toFixed(1)}s`, result.toolsUsed.length && `工具 ${result.toolsUsed.length} 次`, usageText, quotaWarning, contextWarning,
-        ...(overrides.goalAutoFull ? ['模式 full(goal自动)', '不限时'] : overrides.isGoalTurn ? [`模式 ${overrides.effectiveMode}`, '不限时'] : [`模式 ${freshChat.mode}`]),
-        actualEffort ? `强度 ${actualEffort}` : (effortFallback ? '强度 default(不支持已自动回退)' : ''), staleReset && '已自动重置失效会话',
-        isAsyncKeepalive ? '🟢 后台保活中' : (result.engine === 'acp' && !result.aborted ? '⚡ ACP 极速复用' : isParked && !result.aborted ? '⚡ 热池复用' : ''),
-        `目录 ${path.basename(freshChat.cwd) || freshChat.cwd}`, `会话 ${result.conversationId ? result.conversationId.slice(0, 8) : '-'}`,
-      ].filter(Boolean).join(' · ');
+      const { effectiveUsage, resolvedModel, quotaWarning, contextTokens, contextWarning } = computeTurnWarnings({ ts, convId: finalConvId, resultUsage: result.usage, model: result.model || freshChat.model || config?.agy?.defaultModel || '', suppressContext: compactedOk });
+      const liveTempFull = !overrides.goalAutoFull && freshChat.mode === 'full' && Number(freshChat.fullExpiresAt || 0) > Date.now();
+      const liveRemainMin = liveTempFull ? Math.max(1, Math.ceil((freshChat.fullExpiresAt - Date.now()) / 60000)) : 0;
+      const modeText = overrides.goalAutoFull ? 'full(goal·不限时)' : overrides.isGoalTurn ? `${overrides.effectiveMode}(不限时)` : liveTempFull ? `full(余${liveRemainMin}m)` : freshChat.mode;
+      const footer = buildTurnFooter({
+        elapsedMs: Date.now() - runStartedAt, toolsCount: result.toolsUsed.length, usage: effectiveUsage, contextTokens, suppressContext: compactedOk, quotaWarning,
+        engine: result.engine || '', isParked, isAsyncKeepalive, keepaliveReason, aborted: Boolean(result.aborted),
+        model: resolvedModel, effort: actualEffort, effortFallback, modeText, extraNotes: staleReset ? ['已自动重置失效会话'] : [],
+        cwd: freshChat.cwd, conversationId: result.conversationId || '',
+      });
 
-      let title = '✅ Antigravity 已完成', template = 'green', body = result.response, isFailed = false, isPermBlocked = false;
+      let title = '✅ Antigravity 已完成', template = 'green', body = (ts.hasTimeDivider && ts.liveText.trim()) ? ts.liveText.trim() : result.response, isFailed = false, isPermBlocked = false, isTimedOut = false;
       if (result.aborted) { title = '🛑 任务已中止'; template = 'grey'; body = result.response || '任务已被用户中止。'; isFailed = true; }
       else if (compactedOk) {
         title = '🗜️ 上下文已压缩（官方 Checkpoint）';
         if (!body) body = [`- **会话**：\`${(finalConvId || chatState.conversationId || '').slice(0, 8)}\`${preCompactTokens > 0 ? `（压缩前约 \`${formatTokenCount(preCompactTokens)}\` tokens）` : ''}，已在原会话原地生成原生 Checkpoint`, compactFocus && `- **保留重点**：${compactFocus}`, '', '✅ 当前会话上下文已通过 Antigravity 官方 `/compact` 完成压缩精简，直接发送下一条消息即可在原会话无缝继续。'].filter((x) => typeof x === 'string').join('\n');
       } else if (isHardFailed || !body) {
         const lte = result.toolErrors?.at(-1), tErr = lte ? [lte.toolName && `[${lte.toolName}]`, lte.summary, lte.error].filter(Boolean).join(' ') : '';
-        let diag = String(result.stderr || result.error || result.finishedReason || tErr || '').trim();
+        isTimedOut = Boolean(result.timedOut || (isHardFailed && /timed out after \d+s/i.test(`${result.finishedReason || ''}\n${result.error || ''}`)));
+        const rawStderr = String(result.stderr || '').trim(), genericInterrupted = /^error:\s*interrupted$/i.test(rawStderr);
+        let diag = String((isTimedOut || genericInterrupted ? (result.finishedReason || result.error || rawStderr) : (rawStderr || result.error || result.finishedReason)) || tErr || '').trim();
         const trErr = !diag ? inspectTranscriptLastTurnError(finalConvId) : null;
         if (trErr?.error) diag = trErr.error;
         const trimDiag = diag.length > 500 ? `${diag.slice(0, 497)}...` : diag;
-        if (diag && isPermissionDeniedError(diag)) {
+        if (isTimedOut) {
+          isFailed = true; title = '⏱️ 执行超时（已达单轮上限）'; template = 'orange';
+          const limitLabel = effTimeout > 0 ? formatTimeoutLabel(effTimeout) : '超时上限';
+          const parts = [
+            `本次执行已达到单轮超时上限（\`${limitLabel}\`），进程已按超时策略安全终止。`,
+            trimDiag && `**终止详情：** \`${trimDiag}\``,
+            ...(usedSchedTools ? ['', '💡 本轮包含 `schedule` 定时任务；长时间巡检建议点击下方「♾️ 本会话不限时」或发 `/timeout 0`，避免被单轮超时截断。'] : []),
+            ...(modifiedFiles.length ? ['', `✅ 超时前已完成 **${modifiedFiles.length} 个文件** 的修改（改动已保留），可点击「🔍 看改动 Diff」查看。`] : []),
+          ].filter(Boolean);
+          body = result.response ? `${result.response}\n\n---\n${parts.join('\n')}` : parts.join('\n');
+        } else if (diag && isPermissionDeniedError(diag)) {
           isPermBlocked = isFailed = true; title = '⚠️ 执行在权限检查处中断'; template = 'orange';
           const parts = [`当前会话处于 \`${freshChat.mode}\` 模式，飞书无头模式无法弹出终端确认，命令被系统权限检查自动拦截，导致本轮提前中止。`, ...(trErr?.commandLine ? ['', `**被拦截命令：** \`${trErr.commandLine}\``] : []), '', '**中断详情：**', '```', trimDiag, '```', ...(modifiedFiles.length ? ['', `✅ 中断前已完成 **${modifiedFiles.length} 个文件** 的修改（改动已保留，无需重写），切到 \`auto\` 或 \`full\` 模式后继续验证即可。`] : [])];
           body = result.response ? `${result.response}\n\n---\n${parts.join('\n')}` : parts.join('\n');
@@ -402,10 +540,11 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       const turnBoard = !result.aborted && !isFailed ? detectTurnCommandBoard(text, result.toolsUsed) : { kind: '' };
       const buttons = [
         ...(BOARD_END_BTNS[turnBoard.kind] || []), ...(isAsyncKeepalive ? [{ label: '🔌 释放保活', value: { cmd: 'stop_keepalive' } }] : []),
+        ...(isTimedOut && effTimeout > 0 ? [{ label: '♾️ 本会话不限时', type: 'primary', value: { cmd: 'timeout_set', arg: '0', scope: 'chat' } }] : []),
         ...(isPermBlocked && freshChat.mode !== 'auto' ? [{ label: '🤖 切自动模式', type: 'primary', value: { cmd: 'mode', arg: 'auto' } }] : []),
         ...(isPermBlocked && freshChat.mode !== 'full' ? [{ label: '⚡ 30m全权', value: { cmd: 'mode_temp_full', arg: '30' } }] : []),
-        ...(isFailed ? [{ label: '🔄 重试', type: isPermBlocked ? 'default' : 'primary', value: { cmd: 'retry' } }] : []),
-        ...(!result.aborted && modifiedFiles.length ? [{ label: '🔍 看改动 Diff', value: { cmd: 'turn_diff' } }, modifiedFiles.length === 1 ? { label: `📥 发到聊天：${path.basename(modifiedFiles[0]).slice(0, 12)}`, value: { cmd: 'turn_send_file', arg: '0' } } : { label: `📄 查看改动文件(${modifiedFiles.length})`, value: { cmd: 'turn_files' } }] : []),
+        ...(isFailed ? [{ label: '🔄 重试', type: (isPermBlocked || isTimedOut) ? 'default' : 'primary', value: { cmd: 'retry' } }] : []),
+        ...(!result.aborted && modifiedFiles.length ? [{ label: '🔍 看改动 Diff', value: { cmd: 'turn_diff' } }, modifiedFiles.length === 1 ? { label: `📥 发到聊天：${clampFileBtnLabel(modifiedFiles[0])}`, value: { cmd: 'turn_send_file', arg: '0' } } : { label: `📄 查看改动文件(${modifiedFiles.length})`, value: { cmd: 'turn_files' } }] : []),
         ...(drift.drifted ? [{ label: '🔄 同步电脑进展', value: { cmd: 'desktop_sync_latest', arg: freshChat.originDesktopSession.id } }] : []),
         ...(quotaWarning ? [{ label: '📊 查看额度', value: { cmd: 'usage' } }] : []), ...(contextWarning && !result.aborted ? [{ label: '🗜️ 压缩上下文', value: { cmd: 'run_agy_cmd', arg: '/compact' } }] : []),
         ...(freshChat.conversationId ? [{ label: '💻 交回电脑', value: { cmd: 'handoff' } }] : []),
@@ -414,8 +553,8 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
 
       const isWaitingBg = Boolean(isParked && !result.aborted && !isFailed && (usedAsyncTools || (isAsyncWorkflowPrompt(text) && hasSubs)));
       if (isWaitingBg) {
-        const usedSub = result.toolsUsed.some((t) => ['send_message', 'invoke_subagent', 'swarm', 'run_workflow', 'manage_subagents'].includes(String(t || '').toLowerCase()));
-        const usedSched = result.toolsUsed.some((t) => ['schedule', 'manage_task'].includes(String(t || '').toLowerCase()));
+        const usedSub = result.toolsUsed.some((t) => ['send_message', 'invoke_subagent', 'swarm', 'run_workflow'].includes(String(t || '').toLowerCase()));
+        const usedSched = result.toolsUsed.some((t) => String(t || '').toLowerCase() === 'schedule');
         sessionPool.updateMeta(runKey, { lastAsyncBoardKind: turnBoard.kind === 'swarm' || usedSub || hasSubs ? 'swarm' : turnBoard.kind === 'schedule' || usedSched ? 'schedule' : '' });
         if (messageId) {
           const pm = sessionPool.getMeta(runKey);
@@ -454,8 +593,9 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
     if (queue.length >= 5) { await deliverCard({ replyTarget, replyInThread, chatId: payload.chatId, openId: payload.openId, runKey, threadRootId: payload.threadRootId, card: buildCard({ title: '⚠️ 任务队列已满（最多 5 条）', template: 'orange', markdown: '当前等待执行的任务已达上限，请先查看或清理队列后再发新任务。', buttonRows: [[{ label: '📋 查看队列', value: { cmd: 'queue_list' } }, { label: '🛑 中止当前任务', type: 'danger', value: { cmd: 'stop' } }]] }) }).catch(() => {}); return; }
     const queueId = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, item = { id: queueId, queuedAt: Date.now(), payload: { ...payload, sessionKey: runKey, queueReactionId: '' }, queueMessageId: '' };
     queue.push(item); chatQueues.set(runKey, queue);
-    const runningPreview = activeRuns.get(runKey)?.promptPreview || (sessionPool.isAsyncActive?.(runKey) ? '后台协作唤醒执行中' : `全局并行上限已满 (${activeRuns.size}/${maxConcurrent})`);
-    item.queueMessageId = await deliverCard({ replyTarget, replyInThread, chatId: payload.chatId, openId: payload.openId, runKey, threadRootId: payload.threadRootId, card: buildQueuedCard({ position: queue.length, queueId, promptPreview: payload.displayPreview || payload.text, runningPreview }) }).catch(() => '');
+    const activeEntry = activeRuns.get(runKey), isScheduleWait = Boolean(activeEntry?.hasSchedule);
+    const runningPreview = activeEntry?.promptPreview || (sessionPool.isAsyncActive?.(runKey) ? '后台协作唤醒执行中' : `全局并行上限已满 (${activeRuns.size}/${maxConcurrent})`);
+    item.queueMessageId = await deliverCard({ replyTarget, replyInThread, chatId: payload.chatId, openId: payload.openId, runKey, threadRootId: payload.threadRootId, card: buildQueuedCard({ position: queue.length, queueId, promptPreview: payload.displayPreview || payload.text, runningPreview, isScheduleWait }) }).catch(() => '');
   };
 
   return {

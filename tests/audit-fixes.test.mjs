@@ -478,6 +478,12 @@ describe('Comprehensive security, concurrency, perf & UX audit fixes', () => {
 
     assert.equal(DEFAULT_CONFIG.security.autoBindFirstUser, false);
     assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'x.db')), true);
+    assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'conv-demo-0001', '.system_generated', 'logs', 'transcript.jsonl')), true);
+    assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'conv-demo-0001', 'implementation_plan.md.metadata.json')), true);
+    assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'conv-demo-0001', '.env')), true);
+    assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'conv-demo-0001', 'implementation_plan.md')), false);
+    assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.gemini', 'antigravity', 'brain', 'conv-demo-0001', 'walkthrough.md')), false);
+    assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'conv-demo-0001', 'chart.png')), false);
     assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.config', 'gcloud', 'credentials.db')), true);
     assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.git-credentials')), true);
     assert.equal(isSensitiveFilePath(path.join(os.homedir(), '.zsh_history')), true);
@@ -606,5 +612,35 @@ describe('Comprehensive security, concurrency, perf & UX audit fixes', () => {
     const askOnlyReply = extractLatestAssistantReply(askOnlyDir);
     assert.ok(askOnlyReply?.text.includes('需要执行哪些项？（多选）'));
     assert.ok(askOnlyReply?.text.includes('1) A 同步'));
+  });
+
+  it('parses streaming Feishu 234037 file-size errors without blaming im:resource permission', async () => {
+    const { Readable } = await import('node:stream');
+    const {
+      extractFeishuDownloadError,
+      formatAttachmentFailureHint,
+    } = await import('../scripts/lib/media.mjs');
+
+    const streamErr = Object.assign(new Error('Request failed with status code 400'), {
+      response: {
+        status: 400,
+        data: Readable.from([Buffer.from(JSON.stringify({ code: 234037, msg: 'Downloaded file size exceeds limit.' }))]),
+      },
+    });
+    const parsedSize = await extractFeishuDownloadError(streamErr);
+    assert.equal(parsedSize.reason, 'size_limit');
+    assert.equal(parsedSize.code, 234037);
+    assert.ok(parsedSize.error.includes('234037'));
+    assert.ok(parsedSize.error.includes('100 MB'));
+    const sizeHint = formatAttachmentFailureHint([parsedSize]);
+    assert.ok(sizeHint.includes('100 MB'));
+    assert.equal(sizeHint.includes('im:resource'), false);
+
+    const permErr = Object.assign(new Error('Request failed with status code 403'), {
+      response: { status: 403, data: { code: 99991672, msg: 'Access denied. One of the following scopes is required: [im:resource].' } },
+    });
+    const parsedPerm = await extractFeishuDownloadError(permErr);
+    assert.equal(parsedPerm.reason, 'permission');
+    assert.ok(formatAttachmentFailureHint([parsedPerm]).includes('im:resource'));
   });
 });

@@ -9,7 +9,7 @@ const SAFE_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}$/, SAFE_CONV_RE = /
 const TOOL_ERR_STATES = new Set(['ERROR', 'FAILED', 'DENIED', 'CANCELLED', 'CANCELED']);
 const WIN_KEYS = ['USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'ProgramFiles', 'ProgramFiles(x86)'];
 const SAFE_ENV_KEYS = ['SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_CONFIG_HOME', 'LC_ALL', 'LC_CTYPE'];
-const MODELS_TTL = 10 * 60_000, modelsCache = new Map(), modelsInFlight = new Map();
+const MODELS_TTL = 10 * 60_000, MODELS_STALE_TTL = 24 * 60 * 60_000, modelsCache = new Map(), modelsInFlight = new Map();
 
 export const isValidModelName = (m) => { const c = String(m || '').trim(); return Boolean(c && SAFE_MODEL_RE.test(c)); };
 export const isSafeCliConversationId = (id) => { const c = String(id || '').trim(); return Boolean(c && !c.includes('..') && SAFE_CONV_RE.test(c)); };
@@ -33,10 +33,27 @@ export function buildAgyArgs({ prompt = '', useStdin = false, conversationId = '
 }
 
 const cleanSum = (v, n = 80) => String(v || '').replace(/\s+/g, ' ').replace(/`/g, "'").trim().slice(0, n);
+const NOISY_PARAM_KEYS = new Set(['WaitMsBeforeAsync', 'observe', 'observe_diff', 'Overwrite', 'Append', 'BypassSandbox', 'IsDaemon', 'format', 'action_speed', 'stop_on_error', 'interactive_only', 'max_depth', 'max_nodes', 'StartLine', 'EndLine', 'ByteOffset', 'DurationSeconds', 'TimerCondition', 'ExactTiming', 'MaxIterations', 'NotificationTimeoutSeconds']);
+const parseMaybeObj = (v) => { if (v && typeof v === 'object') return v; if (typeof v === 'string' && v.trim().startsWith('{')) { try { const p = JSON.parse(v); return p && typeof p === 'object' ? p : null; } catch {} } return null; };
 export function summarizeToolParameters(toolName, params = {}, fallbackTitle = '') {
   if (params && typeof params === 'object') {
-    for (const [k, lim] of [['CommandLine', 80], ['Path', 80], ['TargetFile', 80], ['query', 80], ['Prompt', 60]]) if (params[k]) return cleanSum(params[k], lim);
-    const k = Object.keys(params)[0]; if (k && params[k] !== undefined && !fallbackTitle) return cleanSum(`${k}=${params[k]}`, 72);
+    if (params.ServerName || params.ToolName) {
+      const target = [params.ServerName, params.ToolName].filter(Boolean).join(':');
+      const inner = parseMaybeObj(params.Arguments);
+      const hint = inner ? (inner.toolSummary || inner.app || inner.action || inner.query || inner.recipe || inner.path || inner.CommandLine || '') : '';
+      return cleanSum(hint && typeof hint !== 'object' ? `${target} (${hint})` : target, 80);
+    }
+    if (toolName === 'update_steps' && Array.isArray(params.steps) && params.steps.length) {
+      const done = params.steps.filter((s) => s?.status === 'done').length, cur = params.steps.find((s) => s?.status === 'in_progress')?.title || params.steps[0]?.title || '';
+      return cleanSum(cur ? `${done}/${params.steps.length} · ${cur}` : `${done}/${params.steps.length} steps`, 80);
+    }
+    if (toolName === 'ask_question' && Array.isArray(params.questions) && params.questions[0]?.question) return cleanSum(params.questions[0].question, 80);
+    for (const [k, lim] of [['CommandLine', 80], ['Path', 80], ['TargetFile', 80], ['toolSummary', 80], ['query', 80], ['Prompt', 60], ['app', 48], ['recipe', 48]]) if (params[k] && typeof params[k] !== 'object') return cleanSum(params[k], lim);
+    if (!fallbackTitle) {
+      for (const [k, v] of Object.entries(params)) {
+        if (!NOISY_PARAM_KEYS.has(k) && v !== undefined && v !== null && typeof v !== 'object' && String(v).trim()) return cleanSum(`${k}=${v}`, 72);
+      }
+    }
   }
   return cleanSum(fallbackTitle || toolName || '', fallbackTitle ? 80 : 40);
 }
@@ -139,10 +156,8 @@ export function execAgyCommand(config, args, { timeoutMs = 15_000, label = `agy 
 
 const modelKey = (c) => `${c?.agy?.bin?.trim() || detectAgyBin()}|${c?.agy?.proxy || ''}`;
 export function seedAgyModelsCache(config, models = []) { if (!Array.isArray(models) || !models.length) return; const clean = [...new Set(models.map((m) => String(m || '').trim()).filter(Boolean))]; if (clean.length) modelsCache.set(modelKey(config), { ts: Date.now(), models: clean }); }
-export async function listAgyModels(config, { timeoutMs = 15_000, forceRefresh = false } = {}) {
-  const key = modelKey(config), hit = !forceRefresh ? modelsCache.get(key) : null;
-  if (hit && Date.now() - hit.ts < MODELS_TTL) return [...hit.models];
-  if (!forceRefresh && modelsInFlight.has(key)) return [...(await modelsInFlight.get(key))];
+function fetchAgyModelsDedup(config, key, timeoutMs) {
+  if (modelsInFlight.has(key)) return modelsInFlight.get(key);
   const p = (async () => {
     const { code, stdout, stderr } = await execAgyCommand(config, ['models'], { timeoutMs, label: 'agy models' });
     if (code !== 0 && !stdout.trim()) throw new Error(stderr.trim() || `agy models exited with code ${code}`);
@@ -151,5 +166,12 @@ export async function listAgyModels(config, { timeoutMs = 15_000, forceRefresh =
     return models;
   })();
   modelsInFlight.set(key, p);
-  try { return [...(await p)]; } finally { modelsInFlight.delete(key); }
+  p.finally(() => { if (modelsInFlight.get(key) === p) modelsInFlight.delete(key); }).catch(() => {});
+  return p;
+}
+export async function listAgyModels(config, { timeoutMs = 15_000, forceRefresh = false } = {}) {
+  const key = modelKey(config), hit = !forceRefresh ? modelsCache.get(key) : null, age = hit ? Date.now() - hit.ts : Infinity;
+  if (hit && age < MODELS_TTL) return [...hit.models];
+  if (hit && age < MODELS_STALE_TTL) { void fetchAgyModelsDedup(config, key, timeoutMs).catch(() => {}); return [...hit.models]; }
+  return [...(await fetchAgyModelsDedup(config, key, timeoutMs))];
 }

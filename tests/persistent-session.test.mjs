@@ -115,7 +115,7 @@ console.log(JSON.stringify({
     await waitUntil(() => calls.cardkitUpdates.length > 0 && activeRuns.size === 0);
     const finalJson = JSON.stringify(calls.cardkitUpdates.at(-1).card);
     assert.ok(!finalJson.includes('32868.3'), `Expected wall-clock duration, got cumulative: ${finalJson}`);
-    const durMatch = finalJson.match(/耗时 (\d+\.\d+)s/);
+    const durMatch = finalJson.match(/⏱️ (\d+\.\d+)s/);
     assert.ok(durMatch && Number(durMatch[1]) < 10, `Expected elapsed < 10s, got ${durMatch?.[0]}`);
   });
 
@@ -248,7 +248,7 @@ rl.on('close', () => {
     const turn1Card = calls.cardkitUpdates[0].card;
     const turn1Json = JSON.stringify(turn1Card);
     assert.ok(turn1Card.header.title.content.includes('已派发后台协作（保活等待中）'));
-    assert.ok(turn1Json.includes('🟢 后台保活中'));
+    assert.ok(turn1Json.includes('🟢 保活(子代理)'));
     assert.ok(turn1Json.includes('🐝 Swarm 看板'));
     assert.ok(turn1Json.includes('🔌 释放保活'));
     assert.ok(!turn1Json.includes('32868.3'));

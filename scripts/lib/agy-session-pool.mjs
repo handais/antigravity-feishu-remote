@@ -2,11 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { buildAgyStreamInputLine, createStreamTurnAccumulator, isChildAlive, isSafeCliConversationId, killChildTree, normalizeAddDirs, parseAgyStreamLine, runAgyTurn, scheduleSigkill, serializeSettingsArg, spawnAgyStreamProcess } from './agy-runner.mjs';
+import { pickActivePendingSchedule, readTranscriptCommandTelemetry } from './command-boards.mjs';
 import { getGeminiRoot } from './desktop-sessions.mjs';
 
-export const ASYNC_ORCHESTRATION_TOOLS = new Set(['invoke_subagent', 'send_message', 'manage_subagents', 'swarm', 'schedule', 'manage_task', 'run_workflow']);
-const NATURAL_ASYNC_RE = /(?:\d+\s*(?:秒|分钟?|小时|天)\s*(?:之?后|后).{0,18}(?:提醒|通知|告诉|叫我|发给我|检查|巡检|执行|跑)|(?:每隔|每天|每小时|定时|闹钟).{0,16}(?:提醒|巡检|汇报|执行|检查|跑)|(?:启动|派发|开|用).{0,10}(?:子代理|subagent|多\s*agent|并行代理)|\b(?:remind\s+me\s+in|in\s+\d+\s*(?:sec|second|min|minute|hour)s?\b.{0,24}\b(?:remind|ping|notify|check|run)|cron\s+job|every\s+\d+\s*(?:min|minute|hour)s?\b|spawn\s+(?:a\s+)?subagent)\b)/i;
+export const ASYNC_ORCHESTRATION_TOOLS = new Set(['invoke_subagent', 'send_message', 'swarm', 'schedule', 'run_workflow']);
+const NATURAL_ASYNC_RE = /(?:\d+\s*(?:秒|分钟?|小时|天)\s*(?:之?后|后).{0,18}(?:提醒|通知|告诉|叫我|发给我|检查|复查|核对|查看|看下|看一下|跟进|巡检|汇报|执行|跑)|(?:每隔|每天|每小时|定时|定期|闹钟).{0,16}(?:提醒|巡检|复查|查看|看下|跟进|监控|汇报|执行|检查|跑|盯)|(?:帮我|帮忙)?(?:盯一下|盯着|守着|通宵|过夜|持续监控).{0,18}(?:晚上|今晚|夜间|明早|失败|failed|报错|巡检|debug|构建|测试|部署|作业|任务|日志|log|进度|跑完|编译|回归)|(?:启动|派发|开|用).{0,10}(?:子代理|subagent|多\s*agent|并行代理)|\b(?:remind\s+me\s+in|in\s+\d+\s*(?:sec|second|min|minute|hour)s?\b.{0,24}\b(?:remind|ping|notify|check|recheck|run)|cron\s+job|every\s+\d+\s*(?:min|minute|hour)s?\b|spawn\s+(?:a\s+)?subagent)\b)/i;
 export const isAsyncWorkflowPrompt = (text = '') => { const c = String(text || '').trim().replace(/^\[agy\]\s*/i, ''); return /^\/(?:teamwork|swarm|schedule)(?:\s|$)/i.test(c) || NATURAL_ASYNC_RE.test(c); };
+export function hasActiveScheduleInTurn(convId = '', toolsUsed = []) {
+  const usedSched = Array.isArray(toolsUsed) && toolsUsed.some((n) => String(n || '').toLowerCase() === 'schedule');
+  if (convId && isSafeCliConversationId(convId)) {
+    const tel = readTranscriptCommandTelemetry(convId, { maxTailBytes: 512 * 1024 });
+    if (Array.isArray(tel?.schedules) && tel.schedules.length > 0) return Boolean(pickActivePendingSchedule(tel.schedules));
+  }
+  return usedSched;
+}
 
 const makeSig = ({ cwd, mode, model, effort, addDirs, settings, config, bridgeMeta }) => {
   const cleanAddDirs = normalizeAddDirs(addDirs), cleanSettings = serializeSettingsArg(settings);
@@ -118,7 +127,24 @@ export function createAgySessionPool({ maxSessions = 4, idleTtlMs = 30 * 60_000,
       const term = () => { if (isChildAlive(entry.child)) { killChildTree(entry.child, 'SIGTERM', entry.useDetached); killTimer = scheduleSigkill(entry.child, entry.useDetached, 3000); } };
       const onAbort = () => { if (entry.activeTurn) { entry.activeTurn.aborted = true; term(); } };
       const normT = Number.isFinite(Number(timeoutSeconds)) && Number(timeoutSeconds) > 0 ? Number(timeoutSeconds) : 0;
-      if (normT > 0) { timeoutTimer = setTimeout(() => { if (entry.activeTurn) { entry.activeTurn.timedOut = true; term(); } }, normT * 1000); timeoutTimer.unref?.(); }
+      const armTurnTimeout = () => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (normT <= 0) return;
+        timeoutTimer = setTimeout(() => {
+          const t = entry.activeTurn;
+          if (!t || t.aborted) return;
+          const cid = t.acc?.resolvedConvId || entry.conversationId || '';
+          if (hasActiveScheduleInTurn(cid, t.acc?.toolsUsed)) {
+            console.warn(`[feishu-remote] Turn timeout deferred: active schedule pending for conv=${cid.slice(0, 8) || entry.key}`);
+            armTurnTimeout();
+            return;
+          }
+          t.timedOut = true;
+          term();
+        }, normT * 1000);
+        timeoutTimer.unref?.();
+      };
+      armTurnTimeout();
       const acc = createStreamTurnAccumulator(conversationId || entry.conversationId || '');
       entry.activeTurn = { startedAt: acc.startedAt, acc, aborted: false, timedOut: false, timeoutSeconds: normT, onEvent, settle: (r) => done(resolve, r), reject: (e) => done(reject, e) };
       if (signal?.aborted) { entry.activeTurn.aborted = true; term(); entry.activeTurn.settle(buildPoolResult(acc, entry.conversationId, entry.stderr, { status: 'ABORTED', exitCode: -1, aborted: true })); release(runKey, { immediate: true, force: true }); return; }

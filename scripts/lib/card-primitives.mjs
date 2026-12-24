@@ -21,8 +21,25 @@ function pushButtonRows(elements, rows) {
   }
 }
 
+const VALID_TAG_COLORS = new Set(['neutral', 'blue', 'wathet', 'turquoise', 'green', 'yellow', 'orange', 'red', 'carmine', 'violet', 'purple', 'indigo', 'lime']);
+const escFooterText = (s) => String(s ?? '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+export function renderFooterMarkdown(footer) {
+  if (!footer) return '';
+  if (typeof footer === 'string') return `<font color='grey'>${escFooterText(footer)}</font>`;
+  if (typeof footer === 'object') {
+    const tags = Array.isArray(footer.tags) ? footer.tags.filter((t) => t && String(t.text || '').trim()) : [];
+    const tagLine = tags.map((t) => `<text_tag color='${VALID_TAG_COLORS.has(t.color) ? t.color : 'neutral'}'>${escFooterText(String(t.text).trim())}</text_tag>`).join(' ');
+    const meta = String(footer.meta || '').trim();
+    const metaLine = meta ? `<font color='grey'>${escFooterText(meta)}</font>` : '';
+    return [tagLine, metaLine].filter(Boolean).join('\n');
+  }
+  return '';
+}
+
 function cardShell({ title, template = 'blue', elements, footer = '', summary = '' }) {
-  if (footer) elements.push({ tag: 'markdown', content: `<font color='grey'>${String(footer).replace(/</g, '&lt;').replace(/>/g, '&gt;')}</font>`, text_size: 'notation' });
+  const footerMd = renderFooterMarkdown(footer);
+  if (footerMd) elements.push({ tag: 'markdown', content: footerMd, text_size: 'notation' });
   const sum = String(summary || '').trim();
   return { schema: '2.0', config: { wide_screen_mode: true, update_multi: true, ...(sum ? { summary: { content: sum } } : {}) }, header: { template, title: { tag: 'plain_text', content: title } }, body: { elements } };
 }

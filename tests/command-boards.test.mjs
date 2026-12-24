@@ -25,6 +25,7 @@ const {
   buildSwarmBoardCard,
   detectTurnCommandBoard,
   inspectCommandBoardTelemetry,
+  readTranscriptCommandTelemetry,
   SCHEDULE_PRESET_TEMPLATES,
 } = await import('../scripts/lib/command-boards.mjs');
 
@@ -423,6 +424,20 @@ describe('command-boards dashboards, telemetry & missing menu commands', () => {
     assert.deepEqual(detectTurnCommandBoard('/goal 跑通全量测试'), { kind: 'goal' });
     assert.deepEqual(detectTurnCommandBoard('/swarm 多端审查'), { kind: 'swarm' });
     assert.deepEqual(detectTurnCommandBoard('普通指令', ['schedule']), { kind: 'schedule' });
+    assert.deepEqual(detectTurnCommandBoard('普通指令', ['run_command', 'manage_task']), { kind: '' });
+
+    // Killing an unrelated shell background task (task-800) must NOT cancel an active schedule (task-721)
+    const convKeepSched = 'conv-kill-shell-keeps-sched';
+    const schedLogsDir = path.join(env.geminiDir, 'antigravity-cli', 'brain', convKeepSched, '.system_generated', 'logs');
+    fs.mkdirSync(schedLogsDir, { recursive: true });
+    fs.writeFileSync(path.join(schedLogsDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 720, type: 'PLANNER_RESPONSE', created_at: new Date().toISOString(), tool_calls: [{ name: 'schedule', args: { CronExpression: '"15 * * * *"', Prompt: '"overnight"' } }] }),
+      JSON.stringify({ step_index: 721, type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${convKeepSched}/task-721` }),
+      JSON.stringify({ step_index: 800, type: 'PLANNER_RESPONSE', created_at: new Date().toISOString(), tool_calls: [{ name: 'manage_task', args: { Action: '"kill"', TaskId: `"${convKeepSched}/task-800"` } }] }),
+    ].join('\n') + '\n');
+    const keepSchedTel = readTranscriptCommandTelemetry(convKeepSched);
+    assert.equal(keepSchedTel.schedules.length, 1);
+    assert.equal(keepSchedTel.schedules[0].cancelled, false, 'Killing shell task-800 must not cancel schedule task-721');
 
     // Board button visibility on empty/ordinary sessions
     const planIdleJson = JSON.stringify(buildPlanBoardCard({
@@ -610,8 +625,7 @@ console.log(JSON.stringify({ event: 'result', status: 'SUCCESS', stats: { durati
     assert.equal(goalCliArgs.includes('--print-timeout'), false);
 
     const goalCardJson = JSON.stringify(calls.cardkitUpdates.at(-1).card);
-    assert.ok(goalCardJson.includes('模式 full(goal自动)'));
-    assert.ok(goalCardJson.includes('不限时'));
+    assert.ok(goalCardJson.includes('full(goal·不限时)'));
     assert.ok(goalCardJson.includes('🎯 Goal 看板'));
 
     assert.equal(loadState().chats.oc_board_p2p.mode, 'auto');

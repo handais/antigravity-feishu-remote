@@ -5,7 +5,7 @@ import { loadState, resolveOwnerOpenId, resolveRiskyApprovalEnabled, resolveStop
 import {
   buildAgySkillsCard, buildCard, buildControlPanelCard, buildDesktopSessionsCard, buildDirSearchCard, buildDirsCard,
   buildEffortCard, buildGitStatusCard, buildNewSessionCard, buildNotifyCard, buildPluginUpdateCard, buildQueueListCard,
-  buildRunningTasksCard, buildScopesCard, buildTasksCard, buildTimeoutCard, buildUsageCard, canonicalizeDirPath,
+  buildRunningTasksCard, buildScopesCard, buildTasksCard, buildTimeoutCard, buildUsageCard, canonicalizeDirPath, chunkButtons,
   getActivePendingCommand, patchCard, refreshDisabledPluginsInBackground, replyCard as sendReplyCard, searchDirsFuzzy, sendLocalMedia, stampCardThreadRoot,
 } from './feishu-api.mjs';
 import { defaultUsageTracker, formatCompactUsageInline } from './agy-usage.mjs';
@@ -21,7 +21,7 @@ import {
   normalizeTempMinutes, parseTimeoutArg, replySimpleCard, resetChatToNewSession, resolveDefaultTopicChatId,
   resolveEffectiveTimeoutSeconds, togglePinFavoriteDir,
 } from './bridge-helpers.mjs';
-import { buildGoalBoardCard, buildPlanBoardCard, buildScheduleBoardCard, buildSwarmBoardCard, collectRunningTasksSnapshot, inspectCommandBoardTelemetry } from './command-boards.mjs';
+import { buildGoalBoardCard, buildPlanBoardCard, buildScheduleBoardCard, buildSwarmBoardCard, collectRunningTasksSnapshot, formatCompactDuration, inspectCommandBoardTelemetry } from './command-boards.mjs';
 
 const PANEL_BTN = [{ label: '⚙️ 控制面板', value: { cmd: 'panel' } }];
 
@@ -86,11 +86,11 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
         chatState.originDesktopSession?.id && `- **关联桌面会话**：${chatState.originDesktopSession.title || '(无标题)'}（\`${chatState.originDesktopSession.id.slice(0, 8)}\`）`,
         chatState.pendingHandoff && `- **待注入电脑端上下文**：\`${chatState.pendingHandoff.id?.slice(0, 8) || '-'}\` · ${chatState.pendingHandoff.title || '(无标题)'}`,
         ap && `- **已预选命令**：\`${ap.prefix}\`（下条消息自动拼接，发 \`/cancel\` 可取消）`,
-        `- **运行中任务**：${running ? `是（已运行 ${Math.round((Date.now() - running.startedAt) / 1000)}s）` : '空闲'}`,
+        `- **运行中任务**：${running ? `是（已运行 ${formatCompactDuration(Math.round((Date.now() - running.startedAt) / 1000))}）` : '空闲'}`,
         activeRuns.size > 0 && `- **全局并行运行**：\`${activeRuns.size}/${config.agy.maxConcurrentRuns || 4}\``, parked > 0 && `- **后台保活会话**：\`${parked}\` 个（发 \`/ps\` 查看活性与进度）`,
         `- **排队中任务**：\`${queueLength}\` 条`, `- **守护进程在线**：\`${formatUptime(Date.now() - startedAt)}\``,
       ].filter(Boolean);
-      return say('blue', '📊 当前状态', lines.join('\n'), [[{ label: '⚙️ 打开控制面板', type: 'primary', value: { cmd: 'panel' } }, { label: '📡 运行任务', value: { cmd: 'running_list', inplace: true } }, { label: '📊 查看额度', value: { cmd: 'usage', inplace: true } }, { label: '🧩 命令', value: { cmd: 'skills_menu' } }, { label: '📋 查看队列', value: { cmd: 'queue_list' } }]]);
+      return say('blue', '📊 当前状态', lines.join('\n'), chunkButtons([{ label: '⚙️ 打开控制面板', type: 'primary', value: { cmd: 'panel' } }, { label: '📡 运行任务', value: { cmd: 'running_list', inplace: true } }, { label: '📊 查看额度', value: { cmd: 'usage', inplace: true } }, { label: '🧩 命令', value: { cmd: 'skills_menu' } }, { label: '📋 查看队列', value: { cmd: 'queue_list' } }], 3));
     },
     '/ps': () => replyCard(buildRunningTasksCard({ items: collectRunningTasksSnapshot({ activeRuns, sessionPool: runner?.sessionPool, state }), currentRunKey: runKey, maxConcurrent: config?.agy?.maxConcurrentRuns || 4, totalQueued: runner.totalQueuedCount() })),
     '/usage': async () => {
@@ -261,7 +261,7 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
       if (arg !== 'default' && !isValidModelName(arg)) return say('red', '❌ 无效模型名称', '模型名称仅允许字母、数字及 `. _ : / @ + -` 字符。', [PANEL_BTN]);
       mutateChat((c) => { c.model = arg === 'default' ? '' : arg; }); return say('green', '🧠 已更新模型设置', `当前模型已设置为：\`${chatState.model || 'default'}\``, [PANEL_BTN]);
     },
-    '/models': async () => { try { await replyCard(buildModelsCard(await listAgyModels(config), chatState.model)); } catch (e) { await say('red', '❌ 查询模型失败', String(e.message || e)); } },
+    '/models': async () => { try { await replyCard(buildModelsCard(await listAgyModels(config), chatState.model, chatState.effort || config.agy.defaultEffort || '')); } catch (e) { await say('red', '❌ 查询模型失败', String(e.message || e)); } },
     '/stop': () => {
       const running = activeRuns.get(runKey);
       if (!running) { const p = getActivePendingCommand(chatState); if (p) { mutateChat((c) => { c.pendingCommand = null; }); return say('green', '✅ 已取消预选命令', `已取消待拼接的命令前缀 \`${p.prefix}\`，下条消息将按普通对话发送。`, [[{ label: '🧩 重新选择命令', value: { cmd: 'skills_menu' } }, ...PANEL_BTN]]); } return say('grey', 'ℹ️ 当前无运行中任务', '这个对话目前是空闲状态。', [PANEL_BTN]); }

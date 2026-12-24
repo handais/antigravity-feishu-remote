@@ -7,6 +7,7 @@ import { detectAgyBin, resolveRiskyApprovalEnabled } from './config.mjs';
 import { classifyCommandRisk, classifyWritePathRisk, extractApplyPatchPaths } from './command-guard.mjs';
 import { isSensitiveFilePath } from './security.mjs';
 import { buildChildEnv, isChildAlive, isSafeCliConversationId, isValidModelName, killChildTree, normalizeAddDirs, prepareSpawnTarget, scheduleSigkill, seedAgyModelsCache, summarizeToolParameters } from './agy-runner.mjs';
+import { hasActiveScheduleInTurn } from './agy-session-pool.mjs';
 
 const ACP_PROTOCOL_VERSION = 1, INIT_TIMEOUT_MS = 12_000, RPC_TIMEOUT_MS = 25_000, MAX_LOADED_SESSIONS = 12;
 const MAX_MEDIA_ITEMS = 4, MAX_MEDIA_BYTES = Math.floor(3.5 * 1024 * 1024), MAX_TOTAL_BYTES = 12 * 1024 * 1024;
@@ -123,7 +124,7 @@ function isRiskyAcpToolCall(toolName, args, cwd, toolTitle = '') {
   return false;
 }
 
-const makeAcpResult = (startedAt, base) => ({ conversationId: '', response: '', status: 'SUCCESS', finishedReason: '', error: '', durationSeconds: (Date.now() - startedAt) / 1000, usage: null, toolsUsed: [], toolErrors: [], stderr: '', exitCode: 0, aborted: false, compacted: false, persistent: false, engine: 'acp', ...base });
+const makeAcpResult = (startedAt, base) => ({ conversationId: '', response: '', status: 'SUCCESS', finishedReason: '', error: '', durationSeconds: (Date.now() - startedAt) / 1000, usage: null, model: '', toolsUsed: [], toolErrors: [], stderr: '', exitCode: 0, aborted: false, compacted: false, persistent: false, engine: 'acp', ...base });
 
 export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, initTimeoutMs = INIT_TIMEOUT_MS } = {}) {
   let proc = null, nextRpcId = 1, cachedModels = [];
@@ -204,11 +205,23 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
     }
   };
 
-  const rpcCall = (targetProc, method, params, timeoutMs = RPC_TIMEOUT_MS) => new Promise((resolve, reject) => {
+  const rpcCall = (targetProc, method, params, timeoutMs = RPC_TIMEOUT_MS, shouldDeferTimeout = null) => new Promise((resolve, reject) => {
     if (!targetProc || !isChildAlive(targetProc.child)) return reject(new Error(`ACP process is not running (${method})`));
-    const id = nextRpcId++, timer = timeoutMs > 0 ? setTimeout(() => { pendingRpc.delete(id); reject(new Error(`ACP ${method} timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs) : null;
-    timer?.unref?.();
-    pendingRpc.set(id, { proc: targetProc, resolve: (v) => { if (timer) clearTimeout(timer); resolve(v); }, reject: (e) => { if (timer) clearTimeout(timer); reject(e); }, timer });
+    const id = nextRpcId++;
+    let timer = null;
+    const armTimer = () => {
+      if (timer) clearTimeout(timer);
+      if (!(timeoutMs > 0)) return;
+      timer = setTimeout(() => {
+        if (!pendingRpc.has(id)) return;
+        if (typeof shouldDeferTimeout === 'function' && shouldDeferTimeout()) { armTimer(); return; }
+        pendingRpc.delete(id);
+        reject(Object.assign(new Error(`ACP ${method} timed out after ${Math.round(timeoutMs / 1000)}s`), { timedOut: true }));
+      }, timeoutMs);
+      timer.unref?.();
+    };
+    armTimer();
+    pendingRpc.set(id, { proc: targetProc, resolve: (v) => { if (timer) clearTimeout(timer); resolve(v); }, reject: (e) => { if (timer) clearTimeout(timer); reject(e); }, get timer() { return timer; } });
     try { writeJsonLine(targetProc.child, { jsonrpc: '2.0', id, method, params }); } catch (err) { if (timer) clearTimeout(timer); pendingRpc.delete(id); reject(err); }
   });
 
@@ -290,7 +303,15 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
       try {
         await evictIfNeeded(targetProc, maxLoadedSessions);
         const baseParams = { cwd: resolvedCwd, mcpServers: [], ...(cleanAddDirs.length ? { additionalDirectories: cleanAddDirs } : {}) };
-        const res = convId ? await rpcCall(targetProc, 'session/resume', { sessionId: convId, ...baseParams }, 20_000) : await rpcCall(targetProc, 'session/new', baseParams, 25_000);
+        let res;
+        if (convId) {
+          try { res = await rpcCall(targetProc, 'session/resume', { sessionId: convId, ...baseParams }, 20_000); }
+          catch (resumeErr) {
+            if (!/session\/load|failed\s+to\s+read\s+session/i.test(String(resumeErr?.message || ''))) throw resumeErr;
+            try { res = await rpcCall(targetProc, 'session/load', { sessionId: convId, ...baseParams }, 20_000); }
+            catch { throw resumeErr; }
+          }
+        } else res = await rpcCall(targetProc, 'session/new', baseParams, 25_000);
         const sid = String(res?.sessionId || convId || '').trim(); if (!sid) throw new Error('ACP failed to return sessionId');
         const cfgOpts = Array.isArray(res?.configOptions) ? res.configOptions : [], curOpt = (id, fb = '') => String(cfgOpts.find((c) => c?.id === id)?.currentValue || fb);
         const models = extractModelsFromSessionResult(res); if (models.length) { cachedModels = models; seedAgyModelsCache(config, models); }
@@ -324,13 +345,13 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
     const promptTimeoutMs = Number.isFinite(Number(timeoutSeconds)) && Number(timeoutSeconds) > 0 ? Number(timeoutSeconds) * 1000 : 0;
     try {
       const blocks = isCompactTurn ? [{ type: 'text', text: String(prompt ?? '') }] : await buildAcpPromptBlocksAsync(prompt, mediaFiles);
-      const res = await rpcCall(targetProc, 'session/prompt', { sessionId, prompt: blocks }, promptTimeoutMs), stopReason = String(res?.stopReason || '').trim();
+      const res = await rpcCall(targetProc, 'session/prompt', { sessionId, prompt: blocks }, promptTimeoutMs, () => hasActiveScheduleInTurn(sessionId, turn.toolsUsed)), stopReason = String(res?.stopReason || '').trim();
       const usage = normalizeAcpUsage(res?.usage, turn.lastUsage?.context_tokens || 0) || turn.lastUsage || null;
       const aborted = Boolean(turn.aborted || stopReason === 'cancelled'), isErr = !aborted && Boolean(stopReason && !['end_turn', 'max_tokens'].includes(stopReason));
-      return makeAcpResult(startedAt, { conversationId: sessionId, response: turn.accumulatedText.trim(), status: aborted ? 'ABORTED' : isErr ? 'ERROR' : 'SUCCESS', finishedReason: stopReason, error: isErr ? `ACP stopped with reason: ${stopReason}` : '', usage, toolsUsed: [...turn.toolsUsed], toolErrors: [...turn.toolErrors], exitCode: aborted ? 130 : isErr ? 1 : 0, aborted, compacted: Boolean(isCompactTurn && !aborted && !isErr), persistent: true });
+      return makeAcpResult(startedAt, { conversationId: sessionId, response: turn.accumulatedText.trim(), status: aborted ? 'ABORTED' : isErr ? 'ERROR' : 'SUCCESS', finishedReason: stopReason, error: isErr ? `ACP stopped with reason: ${stopReason}` : '', usage, model: sess?.model || '', toolsUsed: [...turn.toolsUsed], toolErrors: [...turn.toolErrors], exitCode: aborted ? 130 : isErr ? 1 : 0, aborted, compacted: Boolean(isCompactTurn && !aborted && !isErr), persistent: true });
     } catch (err) {
-      const msg = String(err?.message || err), aborted = Boolean(turn.aborted); cancelSession();
-      return makeAcpResult(startedAt, { conversationId: sessionId, response: turn.accumulatedText.trim(), status: aborted ? 'ABORTED' : 'ERROR', finishedReason: msg, error: msg, usage: turn.lastUsage || null, toolsUsed: [...turn.toolsUsed], toolErrors: [...turn.toolErrors], stderr: targetProc?.stderr?.trim() || '', exitCode: aborted ? 130 : 1, aborted, persistent: isChildAlive(targetProc?.child) });
+      const msg = String(err?.message || err), aborted = Boolean(turn.aborted), timedOut = Boolean(!aborted && err?.timedOut); cancelSession();
+      return makeAcpResult(startedAt, { conversationId: sessionId, response: turn.accumulatedText.trim(), status: aborted ? 'ABORTED' : 'ERROR', finishedReason: msg, error: msg, usage: turn.lastUsage || null, model: sess?.model || '', toolsUsed: [...turn.toolsUsed], toolErrors: [...turn.toolErrors], stderr: targetProc?.stderr?.trim() || '', exitCode: aborted ? 130 : timedOut ? 124 : 1, aborted, ...(timedOut ? { timedOut: true } : {}), persistent: isChildAlive(targetProc?.child) });
     } finally {
       signal?.removeEventListener('abort', onAbort);
       if (activeTurns.get(sessionId) === turn) activeTurns.delete(sessionId);

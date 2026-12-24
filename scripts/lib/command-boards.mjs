@@ -11,7 +11,7 @@ import { readJsonSafe } from './io-utils.mjs';
 export const SCHEDULE_PRESET_TEMPLATES = { remind_5m: { label: '⏰ 5分钟后提醒', template: '5分钟后提醒我：' }, remind_30m: { label: '⏰ 30分钟后提醒', template: '30分钟后提醒我：' }, hourly_check: { label: '🔁 每小时巡检', template: '每小时巡检一次：' }, daily_9am: { label: '🌅 每日9点汇报', template: '每天早上9点定时执行：' } };
 export const BOARD_QUICK_PROMPTS = { swarm_status: '请汇总当前多 Agent / Swarm 团队成员的实时状态、各自进度和是否存在阻塞（只读汇总，不要修改代码）。', schedule_list: '请调用 manage_task(Action="list") 列出当前会话所有活跃的定时任务与 cron，并用简洁清单回报。', schedule_cancel_all: '请调用 manage_task(Action="list") 检查当前会话所有活跃的定时任务与 cron，并逐一取消（Action="kill"）后汇报结果。', plan_approve: '已确认以上计划，请按计划开始执行，完成后汇报改动与验证结果。' };
 
-const ASYNC_TOOLS = new Set(['swarm', 'invoke_subagent', 'send_message', 'manage_subagents', 'schedule', 'manage_task', 'run_workflow']);
+const ASYNC_TOOLS = new Set(['swarm', 'invoke_subagent', 'send_message', 'schedule', 'run_workflow']);
 const telemetryCache = new Map(), childDbCache = new Map(), UNIFIED_TELEMETRY_CAP = 512 * 1024;
 const ipBtn = (label, cmd, extra = {}, type = 'default') => ({ label, type, value: { cmd, ...extra, inplace: true } }), NAV_BTNS = [ipBtn('🧩 命令菜单', 'skills_menu'), ipBtn('⬅️ 返回面板', 'panel')];
 const truncateText = (t, max = 280) => { const c = String(t || '').replace(/\s+/g, ' ').trim(); return !c ? '' : c.length > max ? `${c.slice(0, max - 1)}…` : c; };
@@ -67,7 +67,7 @@ export const queryChildConversationsFromDb = (cid, { maxDepth = 3 } = {}) => que
 export const hasRunningChildSubagents = (cid) => queryChildConversationsInternal(cid, 3).some((c) => !c.killed && (c.notFullyIdle || /running|active|progress/i.test(c.status)));
 
 const compactPath = (raw) => { const p = String(raw || '').trim().replace(/^"|"$/g, '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean); return p.length >= 2 ? `${p.at(-2)}/${p.at(-1)}` : p[0] || String(raw || '').trim(); };
-const createEmptyAcc = () => ({ steps: [], swarmTitle: '', workerMap: new Map(), schedules: [], recentTools: [], pendingToolBatch: [], latestPlanPrompt: '', latestPlanContent: '', inPlanContext: false, hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0 });
+const createEmptyAcc = () => ({ steps: [], swarmTitle: '', workerMap: new Map(), schedules: [], recentTools: [], pendingToolBatch: [], latestPlanPrompt: '', latestPlanContent: '', inPlanContext: false, hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0, lastModel: '' });
 
 function applyTranscriptLines(acc, lines) {
   for (const line of lines) {
@@ -78,19 +78,35 @@ function applyTranscriptLines(acc, lines) {
     if (Number.isFinite(cMs) && cMs > acc.lastEntryAtMs) acc.lastEntryAtMs = cMs;
     if (Number.isFinite(stepNum) && stepNum > acc.lastStepIndex) acc.lastStepIndex = stepNum;
     if (stepCtx > 0) acc.lastContextTokens = stepCtx;
+    if (typeof e.model === 'string' && e.model.trim()) acc.lastModel = e.model.trim();
     if (e.type === 'USER_INPUT' || e.source === 'USER_EXPLICIT') {
       const s = String(e.content || '').trim(), u = (s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i)?.[1] || s).trim();
       if (/^\/(?:teamwork|swarm|schedule|goal)\b/i.test(u)) acc.hasAsyncActivity = true;
       if (/^\/(?:plan|grill-me)\b/i.test(u)) { acc.inPlanContext = true; acc.latestPlanPrompt = u; } else acc.inPlanContext = false;
     }
     if ((e.type === 'PLANNER_RESPONSE' || e.source === 'MODEL') && typeof e.content === 'string' && e.content.trim() && acc.inPlanContext) acc.latestPlanContent = e.content.trim();
-    if (tu === 'GENERIC' && acc.pendingToolBatch.length) { const m = acc.pendingToolBatch.shift(), st = String(e.status || '').trim().toUpperCase(); if (st === 'RUNNING' || m.daemon) { m.daemon = true; m.done = false; } else { m.done = true; m.failed = st === 'ERROR' || st === 'FAILED'; } }
+    if (tu === 'GENERIC' && acc.pendingToolBatch.length) {
+      const m = acc.pendingToolBatch.shift(), st = String(e.status || '').trim().toUpperCase();
+      if (st === 'RUNNING' || m.daemon) { m.daemon = true; m.done = false; } else { m.done = true; m.failed = st === 'ERROR' || st === 'FAILED'; }
+      if (m.toolName === 'schedule' && acc.schedules.length) {
+        const tm = String(e.content || '').match(/task id:\s*([^\s\r\n]+)/i);
+        if (tm?.[1]) acc.schedules[acc.schedules.length - 1].taskId = tm[1].trim();
+      }
+    }
     if (!hasTools) continue;
     for (const tc of e.tool_calls) {
       const name = String(tc?.name || '').trim(), args = getRawArgsObj(tc?.args);
       if (name) {
         acc.lastToolName = name; const pArg = args.Path || args.TargetFile || args.path;
-        acc.lastToolSummary = truncateText(name === 'call_mcp_tool' && args.ToolName ? args.ToolName : args.toolSummary || (pArg ? compactPath(pArg) : args.CommandLine || args.ToolName || ''), 48);
+        let mcpSummary = '';
+        if (name === 'call_mcp_tool' && (args.ServerName || args.ToolName)) {
+          const target = [argVal(args, 'ServerName'), argVal(args, 'ToolName')].filter((v) => v && typeof v !== 'object').join(':');
+          const inner = argVal(args, 'Arguments');
+          const hint = inner && typeof inner === 'object' ? (inner.toolSummary || inner.app || inner.action || inner.query || '') : '';
+          mcpSummary = hint && typeof hint !== 'object' ? `${target} (${hint})` : target;
+        }
+        const rawSum = mcpSummary || (typeof args.toolSummary === 'string' ? args.toolSummary : '') || (typeof pArg === 'string' ? compactPath(pArg) : '') || (typeof args.CommandLine === 'string' ? args.CommandLine : '') || (typeof args.ToolName === 'string' ? args.ToolName : '');
+        acc.lastToolSummary = truncateText(rawSum, 48);
         if (name !== 'update_steps') { const isD = argVal(args, 'IsDaemon'), isD2 = argVal(args, 'isDaemon'), rec = { stepIndex: Number.isFinite(stepNum) && stepNum > 0 ? stepNum : 0, toolName: name, summary: acc.lastToolSummary, done: false, failed: false, daemon: isD === true || String(isD || '').trim().toLowerCase() === 'true' || isD2 === true }; acc.recentTools.push(rec); if (acc.recentTools.length > 12) acc.recentTools.shift(); acc.pendingToolBatch.push(rec); }
       }
       if (ASYNC_TOOLS.has(name)) acc.hasAsyncActivity = true;
@@ -104,8 +120,18 @@ function applyTranscriptLines(acc, lines) {
         const subs = argVal(args, 'Subagents');
         for (const it of Array.isArray(subs) ? subs : [args]) { if (!it || typeof it !== 'object') continue; const w = String(parseMaybeJson(it.Role) || parseMaybeJson(it.TypeName) || 'subagent').trim(), rm = String(parseMaybeJson(it.Model) || '').trim(), pv = parseMaybeJson(it.Prompt); acc.workerMap.set(`sub:${w}:${acc.workerMap.size + 1}`, { name: w, model: rm && rm !== 'inherit' ? rm : '', brief: pv ? truncateText(pv, 120) : '', status: 'invoked', source: 'subagent' }); }
       } else if (name === 'manage_subagents' && String(argVal(args, 'Action') || '').trim().toLowerCase() === 'kill_all') { for (const w of acc.workerMap.values()) if (w.source === 'subagent') w.status = 'killed'; }
-      else if (name === 'schedule') { const cron = args.CronExpression ? String(argVal(args, 'CronExpression')).trim() : ''; acc.schedules.push({ kind: cron ? 'cron' : 'timer', cronExpression: cron, durationSeconds: Number(argVal(args, 'DurationSeconds') || 0), isDaemon: Boolean(argVal(args, 'IsDaemon')), maxIterations: Number(argVal(args, 'MaxIterations') || 0), prompt: args.Prompt ? truncateText(argVal(args, 'Prompt'), 100) : '', createdAt: e.created_at || '', createdAtMs: Number.isFinite(cMs) ? cMs : 0, cancelled: false }); }
-      else if (name === 'manage_task' && String(argVal(args, 'Action') || '').trim().toLowerCase() === 'kill') { for (let i = acc.schedules.length - 1; i >= 0; i -= 1) if (!acc.schedules[i].cancelled) { acc.schedules[i].cancelled = true; break; } }
+      else if (name === 'schedule') { const cron = args.CronExpression ? String(argVal(args, 'CronExpression')).trim() : ''; acc.schedules.push({ kind: cron ? 'cron' : 'timer', cronExpression: cron, durationSeconds: Number(argVal(args, 'DurationSeconds') || 0), isDaemon: Boolean(argVal(args, 'IsDaemon')), maxIterations: Number(argVal(args, 'MaxIterations') || 0), prompt: args.Prompt ? truncateText(argVal(args, 'Prompt'), 100) : '', createdAt: e.created_at || '', createdAtMs: Number.isFinite(cMs) ? cMs : 0, stepIndex: Number.isFinite(stepNum) && stepNum > 0 ? stepNum : 0, taskId: '', cancelled: false }); }
+      else if (name === 'manage_task' && String(argVal(args, 'Action') || '').trim().toLowerCase() === 'kill') {
+        const killId = String(argVal(args, 'TaskId') || '').trim();
+        const exact = killId ? acc.schedules.findLast((s) => !s.cancelled && s.taskId && (s.taskId === killId || s.taskId.endsWith(`/${killId}`))) : null;
+        if (exact) exact.cancelled = true;
+        else {
+          const km = killId.match(/(?:^|\/)task-(\d+)$/i), kStep = km ? Number(km[1]) : 0;
+          const byStep = kStep > 0 ? acc.schedules.findLast((s) => !s.cancelled && s.stepIndex > 0 && (s.stepIndex === kStep || s.stepIndex + 1 === kStep)) : null;
+          if (byStep) byStep.cancelled = true;
+          else if (!kStep) { for (let i = acc.schedules.length - 1; i >= 0; i -= 1) if (!acc.schedules[i].cancelled) { acc.schedules[i].cancelled = true; break; } }
+        }
+      }
       else if (name === 'exit_plan_mode' && args.plan) acc.latestPlanContent = String(argVal(args, 'plan')).trim();
     }
   }
@@ -115,7 +141,7 @@ const finalizeTelemetry = (acc, mtimeMs, now) => ({
   steps: acc.steps, swarmTitle: acc.swarmTitle, transcriptWorkers: [...acc.workerMap.values()],
   schedules: acc.schedules.slice(-8).map(({ createdAtMs, ...s }) => ({ ...s, elapsed: !s.cronExpression && s.durationSeconds > 0 && createdAtMs > 0 ? now - createdAtMs >= s.durationSeconds * 1000 : false })),
   planSummary: acc.latestPlanContent ? truncateText(acc.latestPlanContent, 320) : acc.latestPlanPrompt ? `最近规划请求：${truncateText(acc.latestPlanPrompt, 160)}` : '',
-  hasAsyncActivity: acc.hasAsyncActivity, lastEntryAtMs: acc.lastEntryAtMs || Math.round(mtimeMs || 0), lastToolName: acc.lastToolName, lastToolSummary: acc.lastToolSummary, lastStepIndex: acc.lastStepIndex, lastContextTokens: acc.lastContextTokens, recentTools: acc.recentTools.slice(-6),
+  hasAsyncActivity: acc.hasAsyncActivity, lastEntryAtMs: acc.lastEntryAtMs || Math.round(mtimeMs || 0), lastToolName: acc.lastToolName, lastToolSummary: acc.lastToolSummary, lastStepIndex: acc.lastStepIndex, lastContextTokens: acc.lastContextTokens, lastModel: acc.lastModel || '', recentTools: acc.recentTools.slice(-6),
 });
 
 function consumeBuf(acc, buf, baseOffset) {
@@ -129,7 +155,7 @@ function consumeBuf(acc, buf, baseOffset) {
 const readRangeSync = (fp, start, len) => { const fd = fs.openSync(fp, 'r'), buf = Buffer.allocUnsafe(len); let tot = 0; try { while (tot < len) { const n = fs.readSync(fd, buf, tot, len - tot, start + tot); if (n <= 0) break; tot += n; } } finally { try { fs.closeSync(fd); } catch {} } return buf.subarray(0, tot); };
 
 export function readTranscriptCommandTelemetry(conversationId, { maxTailBytes = 1024 * 1024, now = Date.now() } = {}) {
-  const empty = { steps: [], swarmTitle: '', transcriptWorkers: [], schedules: [], planSummary: '', hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0, recentTools: [] };
+  const empty = { steps: [], swarmTitle: '', transcriptWorkers: [], schedules: [], planSummary: '', hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0, lastModel: '', recentTools: [] };
   const brainDir = getBrainDir(conversationId); if (!brainDir) return empty;
   const tp = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
   let stat; try { stat = fs.statSync(tp, { bigint: true }); } catch { return empty; }
@@ -172,11 +198,11 @@ export function collectRunningTasksSnapshot({ activeRuns = null, sessionPool = n
     const steps = tel.steps || [], inProg = steps.find((s) => s.status === 'in_progress'), stepSummary = steps.length ? `${steps.filter((s) => s.status === 'done').length}/${steps.length}${inProg ? ` · ${inProg.title.slice(0, 36)}` : ''}` : '';
     let statusLabel = '', suspectedStuck = false;
     if (isAborting) statusLabel = '🛑 正在中止...';
-    else if (!isActiveRun && !isAsyncActive && pendingSchedule) statusLabel = pendingSchedule.kind === 'timer' && pendingSchedule.remainingSeconds > 0 ? `⏰ 等待定时器（约 ${pendingSchedule.remainingSeconds}s 后继续）` : `⏰ 定时任务保活中${pendingSchedule.cronExpression ? `（${pendingSchedule.cronExpression}）` : ''}`;
+    else if (!isActiveRun && !isAsyncActive && pendingSchedule) statusLabel = pendingSchedule.kind === 'timer' && pendingSchedule.remainingSeconds > 0 ? `⏰ 等待定时器（约 ${formatCompactDuration(pendingSchedule.remainingSeconds)} 后继续）` : `⏰ 定时任务保活中${pendingSchedule.cronExpression ? `（${pendingSchedule.cronExpression}）` : ''}`;
     else if (!isActiveRun && !isAsyncActive && runningSubagents) statusLabel = '🐝 等待后台子代理汇报';
     else if (!isActiveRun && !isAsyncActive) statusLabel = `🟢 后台保活待命（${formatCompactDuration(silentSec)} 前活跃）`;
     else if (silentSec >= 180) { statusLabel = `⚠️ 已静默 ${formatCompactDuration(silentSec)}（疑似卡住或超长推理）`; suspectedStuck = true; }
-    else statusLabel = `${silentSec >= 20 ? '🧠 思考/等待中' : '🟢 活跃推进中'}（${silentSec}s 前${activityHint ? `：${activityHint}` : ''}）`;
+    else statusLabel = `${silentSec >= 20 ? '🧠 思考/等待中' : '🟢 活跃推进中'}（${formatCompactDuration(silentSec)} 前${activityHint ? `：${activityHint}` : ''}）`;
     items.push({ runKey, conversationId, cwd, pid: Number(pool?.pid || 0), promptPreview: String(run?.promptPreview || '').trim(), isActiveRun, isAborting, isAsyncActive, isParked: Boolean(pool), startedAt, elapsedSec: Math.max(0, Math.floor((now - startedAt) / 1000)), lastActivityAt, silentSec, activityHint, stepSummary, lastStepIndex: Number(tel.lastStepIndex || 0), contextTokens: Number(tel.lastContextTokens || 0), pendingSchedule, runningSubagents, statusLabel, suspectedStuck, priority: isActiveRun || isAsyncActive ? 0 : (pendingSchedule || runningSubagents) ? 1 : 2 });
   }
   return items.sort((a, b) => (a.priority - b.priority) || (a.startedAt - b.startedAt));
@@ -229,7 +255,7 @@ export function buildScheduleBoardCard({ chatState, isRunning = false, telemetry
   const mgmtBtns = [ipBtn('🔄 刷新看板', 'cmd_board', { board: 'schedule' }), ...(convId ? [{ label: '📋 查询实时任务', type: 'default', value: { cmd: 'board_quick_prompt', preset: 'schedule_list' } }, ...(data.schedules.some((i) => !i.cancelled && !i.elapsed) ? [{ label: '🧹 取消全部定时', type: 'danger', value: { cmd: 'board_quick_prompt', preset: 'schedule_cancel_all' } }] : [])] : []), ...NAV_BTNS];
   return buildSectionedCard({
     title: '⏰ 定时任务与调度看板 (/schedule)', template: armed ? 'wathet' : 'blue',
-    markdown: [`- **当前会话**：${convId ? `\`${convId.slice(0, 8)}\`` : '（未开始，下条消息新建）'}${isRunning ? ' · ⏳ 任务运行中' : ''}`, armed ? `- **已预选模板**：⏰ \`/schedule${sanitizeForFeishuMarkdown(ap.template ? ` ${ap.template}` : '')}\`（直接发提醒/任务内容即可）` : '- **快捷创建**：点下方常用定时模板，直接发送要定时执行的内容即可', ...(data.schedules.length ? ['', `**📅 本会话已捕获定时记录（最近 ${data.schedules.length} 条）：**`, ...data.schedules.map((it) => `- ${it.cancelled ? '🛑 已取消' : it.elapsed ? '✅ 已触发' : '🟢 待触发/运行中'} · ${it.cronExpression ? `cron \`${it.cronExpression}\`${it.isDaemon ? ' (Daemon)' : ''}` : `单次 \`${it.durationSeconds}s\``}${it.prompt ? ` — ${sanitizeForFeishuMarkdown(it.prompt)}` : ''}`)] : ['', '_（暂未在本会话记录中发现定时任务；也可点下方「📋 查询实时任务」让当前会话核对后台调度器。）_'])].join('\n'),
+    markdown: [`- **当前会话**：${convId ? `\`${convId.slice(0, 8)}\`` : '（未开始，下条消息新建）'}${isRunning ? ' · ⏳ 任务运行中' : ''}`, armed ? `- **已预选模板**：⏰ \`/schedule${sanitizeForFeishuMarkdown(ap.template ? ` ${ap.template}` : '')}\`（直接发提醒/任务内容即可）` : '- **快捷创建**：点下方常用定时模板，直接发送要定时执行的内容即可', ...(data.schedules.length ? ['', `**📅 本会话已捕获定时记录（最近 ${data.schedules.length} 条）：**`, ...data.schedules.map((it) => `- ${it.cancelled ? '🛑 已取消' : it.elapsed ? '✅ 已触发' : '🟢 待触发/运行中'} · ${it.cronExpression ? `cron \`${it.cronExpression}\`${it.isDaemon ? ' (Daemon)' : ''}` : `单次 \`${formatCompactDuration(it.durationSeconds)}\``}${it.prompt ? ` — ${sanitizeForFeishuMarkdown(it.prompt)}` : ''}`)] : ['', '_（暂未在本会话记录中发现定时任务；也可点下方「📋 查询实时任务」让当前会话核对后台调度器。）_'])].join('\n'),
     sections: [{ title: '⚡ 快捷定时模板（点选后直接发提醒/任务内容）', divider: true, rows: chunkButtons(tplBtns, 3) }, { title: '📋 定时任务管理', divider: true, rows: chunkButtons(mgmtBtns, 3) }],
     footer: '发 /schedule（不带内容）或点命令菜单「⏰ 定时看板」可随时查看',
   });
@@ -249,5 +275,5 @@ export function detectTurnCommandBoard(promptText = '', toolsUsed = []) {
   const m = String(promptText || '').trim().replace(/^\[agy\]\s*/i, '').match(/^\/(plan|grill-me|goal|swarm|teamwork|schedule)(?:\s|$)/i);
   if (m) { const k = m[1].toLowerCase(); return { kind: k === 'grill-me' ? 'grill' : k === 'teamwork' ? 'swarm' : k }; }
   const tools = Array.isArray(toolsUsed) ? toolsUsed.map((t) => String(t || '').toLowerCase()) : [];
-  return tools.some((t) => ['swarm', 'invoke_subagent', 'send_message', 'manage_subagents', 'run_workflow'].includes(t)) ? { kind: 'swarm' } : tools.some((t) => t === 'schedule' || t === 'manage_task') ? { kind: 'schedule' } : { kind: '' };
+  return tools.some((t) => ['swarm', 'invoke_subagent', 'send_message', 'manage_subagents', 'run_workflow'].includes(t)) ? { kind: 'swarm' } : tools.some((t) => t === 'schedule') ? { kind: 'schedule' } : { kind: '' };
 }

@@ -6,7 +6,11 @@ import { expandHomePath } from './io-utils.mjs';
 
 const SAFE_ENV = new Set(['.env.example', '.env.sample', '.env.template', '.env.dist']);
 const SENSITIVE_BASE_RE = /^(?:id_(?:rsa|ed25519|ecdsa|dsa)(?:\.ppk)?|user-auth\.json|credentials\.json|application_default_credentials\.json|.*secret.*\.json|secrets?\.(?:ya?ml|toml|ini|json))$|\.(?:pem|key|p12|pfx|jks|keystore|p8|kdbx)$/i;
-const SENSITIVE_PATH_RE = /\/(?:\.ssh|\.aws|\.gnupg|\.gemini|\.config\/gcloud|library\/keychains|(?:\.config\/)?antigravity-feishu)\/|\/(?:\.git-credentials|\.(?:bash|zsh|sh|node_repl|python)_history|\.npmrc|\.netrc|\.pypirc|\.docker\/config\.json|\.kube\/config)$/;
+const SENSITIVE_PATH_RE = /\/(?:\.ssh|\.aws|\.gnupg|\.config\/gcloud|library\/keychains|(?:\.config\/)?antigravity-feishu)\/|\/(?:\.git-credentials|\.(?:bash|zsh|sh|node_repl|python)_history|\.npmrc|\.netrc|\.pypirc|\.docker\/config\.json|\.kube\/config)$/;
+const GEMINI_PATH_RE = /\/\.gemini\//;
+const SAFE_GEMINI_ARTIFACT_RE = /\/\.gemini\/antigravity(?:-cli)?\/brain\/[^/.][^/]*\/([^/.][^/]*)$/;
+const SAFE_GEMINI_ARTIFACT_EXT_RE = /\.(?:md|markdown|txt|png|jpe?g|webp|gif|svg|pdf|docx?|xlsx?|pptx?|csv|tsv|html?)$/i;
+const isSafeGeminiArtifact = (norm) => { const m = norm.match(SAFE_GEMINI_ARTIFACT_RE); return Boolean(m && SAFE_GEMINI_ARTIFACT_EXT_RE.test(m[1])); };
 const CFG_FILES = new Set(['config.json', 'user-auth.json', 'state.json', 'pending-restart.json', 'stop-notify-dedup.json', 'daemon.pid', 'daemon.log', 'daemon.err.log']);
 const CFG_DIRS = new Set(['approvals', 'backups', 'handoffs']);
 const DIFF_HDR_RE = /^diff --git (?:"a\/((?:[^"\\]|\\.)+)"|a\/(\S+)) (?:"b\/((?:[^"\\]|\\.)+)"|b\/(.+))$/;
@@ -55,6 +59,7 @@ function isNormSensitive(norm, cfgNorm) {
   if (!norm) return false;
   const slash = norm.lastIndexOf('/'), base = slash >= 0 ? norm.slice(slash + 1) : norm;
   if (base === '.env' || (base.startsWith('.env.') && !SAFE_ENV.has(base)) || SENSITIVE_BASE_RE.test(base) || SENSITIVE_PATH_RE.test(norm)) return true;
+  if (GEMINI_PATH_RE.test(norm) && !isSafeGeminiArtifact(norm)) return true;
   if (cfgNorm && (norm === cfgNorm || norm.startsWith(`${cfgNorm}/`))) {
     if (norm === cfgNorm) return true;
     const rel = norm.slice(cfgNorm.length + 1), first = rel.indexOf('/');

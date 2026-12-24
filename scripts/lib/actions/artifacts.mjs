@@ -11,6 +11,7 @@ import { buildAskQuestionCard, readAskDecision, readAskRequest, resolveSelectedA
 
 export { isSensitiveFilePath };
 
+const clampFileBtn = (f, max = 16) => { const b = path.basename(String(f || '')); if (b.length <= max) return b; const ext = path.extname(b); return ext && ext.length <= 6 && max - ext.length - 1 >= 4 ? `${b.slice(0, max - ext.length - 1)}…${ext}` : `${b.slice(0, max - 1)}…`; };
 const renderResolvedAsk = (req, rec) => { const st = String(rec?.status || 'expired'); return st === 'answered' ? toastCardResponse('info', '该选择题已提交过', buildAskQuestionCard({ request: req, status: 'answered', answers: rec?.answers, decidedBy: rec?.decidedBy || '' })) : st === 'cancelled' ? toastCardResponse('info', '已切换为文字回复', buildAskQuestionCard({ request: req, status: 'cancelled' })) : toastCardResponse('warning', '⏱️ 该选项等待已超时', buildAskQuestionCard({ request: req, status: 'expired' })); };
 function checkAskExpiry(askId, req) {
   const ex = readAskDecision(askId); if (ex) return renderResolvedAsk(req, ex);
@@ -42,14 +43,14 @@ export async function handleArtifactAction(actionCtx) {
         else lines.push('', '_当前无未提交的 Git diff（可能已提交或仅新建了未跟踪文件）。_');
       } else if (diffInfo.existingFiles.length) lines.push('', '**本地文件状态（非 Git 仓库）：**', ...diffInfo.existingFiles.map((f) => `- \`${f.path}\`（${(f.sizeBytes / 1024).toFixed(1)} KB）`));
       else if (!sensitive.length) lines.push('', '_暂未记录本轮文件改动。_');
-      const btns = [...(files.length === 1 ? [{ label: `📥 发到聊天：${path.basename(files[0]).slice(0, 12)}`, type: 'primary', value: { cmd: 'turn_send_file', arg: '0' } }] : files.length > 1 ? [{ label: `📄 查看改动文件(${files.length})`, type: 'primary', value: { cmd: 'turn_files', inplace: true } }] : []), { label: '💻 交回电脑', value: { cmd: 'handoff', inplace: true } }, { label: '⚙️ 控制面板', value: { cmd: 'panel', inplace: true } }];
+      const btns = [...(files.length === 1 ? [{ label: `📥 发到聊天：${clampFileBtn(files[0])}`, type: 'primary', value: { cmd: 'turn_send_file', arg: '0' } }] : files.length > 1 ? [{ label: `📄 查看改动文件(${files.length})`, type: 'primary', value: { cmd: 'turn_files', inplace: true } }] : []), { label: '💻 交回电脑', value: { cmd: 'handoff', inplace: true } }, { label: '⚙️ 控制面板', value: { cmd: 'panel', inplace: true } }];
       return respondCardOrSend({ inplace, sendToTarget, inplaceToast: '本轮文件改动', sendToast: '已发送本轮改动详情', errLabel: 'send turn_diff card', card: buildCard({ title: '🔍 本轮文件改动详情', template: diffInfo.diff || diffInfo.untrackedFiles.length ? 'wathet' : 'blue', markdown: lines.join('\n'), buttonRows: [btns] }) });
     };
     return typeof actionCtx.runWithinBudget === 'function' ? actionCtx.runWithinBudget('🔍 正在汇总本轮改动详情...', run) : run();
   }
   if (cmd === 'turn_files') {
     const files = Array.isArray(chatState.lastTurnArtifacts?.files) ? chatState.lastTurnArtifacts.files : []; if (!files.length) return toastCardResponse('info', '暂无本轮修改文件记录');
-    const btns = files.slice(0, 8).map((f, i) => ({ label: `📥 发到聊天：${i + 1}. ${path.basename(f).slice(0, 12)}`, type: i === 0 ? 'primary' : 'default', value: { cmd: 'turn_send_file', arg: String(i) } }));
+    const btns = files.slice(0, 8).map((f, i) => ({ label: `📥 发到聊天：${i + 1}. ${clampFileBtn(f, 14)}`, type: i === 0 ? 'primary' : 'default', value: { cmd: 'turn_send_file', arg: String(i) } }));
     return respondCardOrSend({ inplace, sendToTarget, inplaceToast: '本轮修改文件列表', sendToast: '已打开本轮修改文件列表', errLabel: 'send turn_files card', card: buildCard({ title: '📄 本轮改动文件列表', template: 'blue', markdown: [`共记录 **${files.length}** 个本轮修改文件，点击下方按钮即可直接回传到飞书：`, '', ...files.map((f, i) => `${i + 1}. \`${f}\``)].join('\n'), buttonRows: [...chunkButtons(btns, 2), [{ label: '🔍 看改动 Diff', value: { cmd: 'turn_diff', inplace: true } }, { label: '⚙️ 控制面板', value: { cmd: 'panel', inplace: true } }]] }) });
   }
   if (cmd === 'turn_send_file') {

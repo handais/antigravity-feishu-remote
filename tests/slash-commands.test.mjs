@@ -521,4 +521,144 @@ describe('slash-commands coverage', () => {
     assert.equal(loadState().chats.oc_slash.effort, '');
     assert.equal(releasedSessions.length, 3);
   });
+
+  it('buildModelsCard deduplicates bare ACP model IDs, distinguishes orchestrator variants, and exposes all 8+ models as buttons', async () => {
+    const { buildModelsCard, formatModelDisplayName } = await import('../scripts/lib/bridge-helpers.mjs');
+    const rawModels = [
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-pro-orchestrator-neon',
+      'gemini-pro-orchestrator',
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+    ];
+    assert.equal(formatModelDisplayName('gemini-pro-orchestrator-neon'), 'Orch (Neon)');
+    assert.equal(formatModelDisplayName('gemini-pro-orchestrator'), 'Orchestrator');
+    assert.equal(formatModelDisplayName('claude-opus-5-5'), 'Claude Opus 5.5');
+
+    const card = buildModelsCard(rawModels, 'claude-opus-5-5');
+    const md = card.body.elements[0].content;
+    assert.equal(md.includes('(gemini-4-neon)'), false, 'Must not repeat raw ID in parentheses');
+    assert.ok(md.includes('`gemini-4-neon`（Gemini 4 Neon）'));
+
+    const allBtns = card.body.elements
+      .filter((el) => el.tag === 'column_set')
+      .flatMap((el) => el.columns.flatMap((c) => c.elements))
+      .filter((el) => el.tag === 'button');
+    const modelBtns = allBtns.filter((b) => b.behaviors?.[0]?.value?.cmd === 'model' && b.behaviors?.[0]?.value?.arg !== 'default');
+    assert.equal(modelBtns.length, 8, 'All 8 models must have buttons without dropping opus/hydrogen');
+    const labels = modelBtns.map((b) => b.text.content);
+    assert.equal(new Set(labels).size, 8, `All model button labels must be unique, got: ${labels.join(', ')}`);
+    assert.ok(labels.includes('Orch (Neon)'));
+    assert.ok(labels.includes('Orchestrator'));
+    assert.ok(labels.includes('Claude Opus 5.5'));
+    assert.ok(labels.includes('Gemini 4 Hydrogen'));
+    const opusBtn = modelBtns.find((b) => b.behaviors?.[0]?.value?.arg === 'claude-opus-5-5');
+    assert.equal(opusBtn?.type, 'primary');
+  });
+
+  it('buildModelsCard folds CLI effort-suffixed models into concise base models so Hydrogen/Claude/GPT are never dropped or truncated', async () => {
+    const { buildModelsCard, foldModelsByBase } = await import('../scripts/lib/bridge-helpers.mjs');
+    const cliModels = [
+      'gemini-4-neon-high            Gemini Neon (High)',
+      'gemini-4-neon-xhigh           Gemini Neon (XHigh)',
+      'gemini-4-neon-medium          Gemini Neon (Medium)',
+      'gemini-4-neon-low             Gemini Neon (Low)',
+      'gemini-4-carbon-medium        Gemini Carbon (Medium)',
+      'gemini-4-carbon-high          Gemini Carbon (High)',
+      'gemini-4-carbon-low           Gemini Carbon (Low)',
+      'gemini-helium-high            Gemini Helium (High)',
+      'gemini-helium-xhigh           Gemini Helium (XHigh)',
+      'gemini-helium-medium          Gemini Helium (Medium)',
+      'gemini-helium-low             Gemini Helium (Low)',
+      'gemini-4-hydrogen-high        Gemini Hydrogen (High)',
+      'gemini-4-hydrogen-xhigh       Gemini Hydrogen (XHigh)',
+      'gemini-4-hydrogen-medium      Gemini Hydrogen (Medium)',
+      'gemini-4-hydrogen-low         Gemini Hydrogen (Low)',
+      'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+      'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+      'claude-opus-5-5-low           Claude Opus 5.5 (Low)',
+      'claude-opus-5-5-medium        Claude Opus 5.5 (Medium)',
+      'claude-opus-5-5-high          Claude Opus 5.5 (High)',
+      'claude-sonnet-5-5-low         Claude Sonnet 5.5 (Low)',
+      'claude-sonnet-5-5-medium      Claude Sonnet 5.5 (Medium)',
+      'claude-sonnet-5-5-high        Claude Sonnet 5.5 (High)',
+      'gpt-5.4-high                  GPT-5.4 (High)',
+      'gpt-5.4-medium                GPT-5.4 (Medium)',
+    ];
+    const folded = foldModelsByBase(cliModels);
+    assert.equal(folded.length, 9, `Expected 9 unique base models, got ${folded.length}`);
+    assert.deepEqual(folded.find((m) => m.id === 'gemini-4-neon')?.efforts, ['low', 'medium', 'high', 'xhigh']);
+
+    const card = buildModelsCard(cliModels, 'gemini-4-neon-high', 'high');
+    const md = card.body.elements[0].content;
+    assert.ok(md.includes('推理强度'));
+    assert.ok(md.includes('`low/medium/high/xhigh`'));
+    assert.ok(md.includes('`claude-opus-5-5`'));
+    assert.ok(md.includes('`claude-sonnet-5-5`'));
+    assert.ok(md.includes('`gpt-5.4`'));
+
+    const allBtns = card.body.elements
+      .filter((el) => el.tag === 'column_set')
+      .flatMap((el) => el.columns.flatMap((c) => c.elements))
+      .filter((el) => el.tag === 'button');
+    const modelBtns = allBtns.filter((b) => b.behaviors?.[0]?.value?.cmd === 'model' && b.behaviors?.[0]?.value?.arg !== 'default');
+    assert.equal(modelBtns.length, 9, 'All 9 folded models (including Hydrogen, Claude, GPT) must appear as buttons');
+    const args = modelBtns.map((b) => b.behaviors[0].value.arg);
+    assert.ok(args.includes('gemini-4-hydrogen'));
+    assert.ok(args.includes('claude-opus-5-5'));
+    assert.ok(args.includes('claude-sonnet-5-5'));
+    assert.ok(args.includes('gpt-5.4'));
+    for (const b of modelBtns) assert.equal(b.text.content.includes('…'), false, `Button should not truncate: ${b.text.content}`);
+    assert.equal(modelBtns.find((b) => b.behaviors[0].value.arg === 'gemini-4-neon')?.type, 'primary', 'Suffixed currentModel must still highlight folded base model');
+  });
+
+  it('keeps mobile button rows compact (<= 4 cols) and exposes matching action buttons across polished cards', async () => {
+    const {
+      buildControlPanelCard,
+      buildDesktopSessionsCard,
+      buildDirsCard,
+      buildEffortCard,
+      buildNotifyCard,
+      buildOpsCard,
+      buildPluginUpdateCard,
+      buildRunningTasksCard,
+      buildSystemSettingsCard,
+      buildTasksCard,
+    } = await import('../scripts/lib/feishu-cards.mjs');
+    const { buildSessionsCard } = await import('../scripts/lib/bridge-helpers.mjs');
+    const maxCols = (card) => Math.max(0, ...card.body.elements.filter((e) => e.tag === 'column_set').map((e) => e.columns.length));
+    const buttonsOf = (card) => card.body.elements.filter((e) => e.tag === 'column_set').flatMap((e) => e.columns.flatMap((c) => c.elements)).filter((e) => e.tag === 'button');
+
+    const cfg = loadConfig();
+    assert.ok(maxCols(buildControlPanelCard({ chatState: { cwd: env.workDir, mode: 'auto' }, config: cfg })) <= 4);
+    assert.ok(maxCols(buildSystemSettingsCard({ config: cfg, chatState: { cwd: env.workDir, mode: 'auto' } })) <= 3);
+    assert.ok(maxCols(buildOpsCard({ snapshots: [{ id: 's1', shortHash: '11111111', hash: 'h1', createdAt: new Date().toISOString(), reason: 'boot' }], currentHash: 'h2', runningHash: 'h1' })) <= 3);
+    assert.ok(maxCols(buildDirsCard({ chatState: { cwd: env.workDir }, config: cfg })) <= 3);
+    assert.ok(maxCols(buildPluginUpdateCard({ updateInfo: { hasUpdate: true, canAutoUpdate: true, installType: 'git', localVersion: '1.3.0' } })) <= 3);
+    assert.ok(maxCols(buildNotifyCard({ config: cfg })) <= 3);
+
+    const effCard = buildEffortCard('high');
+    assert.ok(maxCols(effCard) <= 2);
+    assert.ok(buttonsOf(effCard).some((b) => b.behaviors?.[0]?.value?.cmd === 'models'));
+
+    const eightDesktop = Array.from({ length: 8 }, (_, i) => ({ id: `desk-${i + 1}`, title: `Desktop task ${i + 1}`, source: 'desktop', takeoverMode: 'handoff', workspace: env.workDir, stepCount: i + 1, lastModifiedMs: Date.now() - i * 1000 }));
+    const deskCard = buildDesktopSessionsCard({ items: eightDesktop });
+    assert.equal(buttonsOf(deskCard).filter((b) => b.behaviors?.[0]?.value?.cmd === 'desktop_preview').length, 8);
+
+    const eightRecent = Array.from({ length: 8 }, (_, i) => ({ id: `conv-000${i + 1}`, summary: `Recent session ${i + 1}`, updatedAt: new Date().toISOString() }));
+    const sessCard = buildSessionsCard({ conversationId: 'conv-0001', recentConversations: eightRecent }, { scope: 'current' });
+    assert.equal(buttonsOf(sessCard).filter((b) => b.behaviors?.[0]?.value?.cmd === 'use').length, 8);
+
+    const sixTasks = Array.from({ length: 6 }, (_, i) => ({ guid: `t-${i + 1}`, summary: `Todo ${i + 1}`, completed: false }));
+    const taskCard = buildTasksCard({ items: sixTasks, authStatus: { authorized: true } });
+    assert.ok(maxCols(taskCard) <= 3);
+    assert.equal(buttonsOf(taskCard).filter((b) => b.behaviors?.[0]?.value?.cmd === 'task_run').length, 6);
+
+    const fiveRunning = Array.from({ length: 5 }, (_, i) => ({ runKey: `rk-${i + 1}`, conversationId: `c-${i + 1}`, cwd: env.workDir, isActiveRun: true, elapsedSec: 12, statusLabel: 'running' }));
+    const runCard = buildRunningTasksCard({ items: fiveRunning });
+    assert.equal(buttonsOf(runCard).filter((b) => b.behaviors?.[0]?.value?.cmd === 'stop_run').length, 5);
+  });
 });

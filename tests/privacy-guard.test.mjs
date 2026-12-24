@@ -26,6 +26,7 @@ const SECRET_RULES = [
   { name: 'secret-token', re: new RegExp('\\b(?:' + 'ghp_[A-Za-z0-9]{20,}|github_' + 'pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\\b', 'g') },
   { name: 'private-key', re: new RegExp('BEGIN [A-Z ]*' + 'PRIVATE KEY') },
   { name: 'feishu-hex-id', re: new RegExp('\\b(?:' + 'cli_[0-9a-f]{12,}|' + 'ou_[0-9a-f]{16,}|' + 'oc_[0-9a-f]{16,}|' + 'om_[0-9a-f]{16,})\\b', 'g') },
+  { name: 'work-env-leak', re: new RegExp('\\b(?:' + 'et' + 'x|' + 'turbo' + 'x|' + 'ex' + 'ceed\\s+turbo' + 'x|' + 'fs' + 'db|' + 'sim' + 'wave)\\b', 'i') },
 ];
 
 const FORBIDDEN_RUNTIME_FILES = ['config.json', 'state.json', 'user-auth.json', '.env', '.env.local'];

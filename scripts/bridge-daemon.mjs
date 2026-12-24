@@ -2,7 +2,7 @@ import * as Lark from '@larksuiteoapi/node-sdk';
 import { loadConfig, loadConfigReadonly, loadStateReadonly, stripProcessProxyEnv, updateConfig, updateState } from './lib/config.mjs';
 import { buildCard, consumePendingCommand, createFeishuClient, createStderrLogger, resolveLarkDomain } from './lib/feishu-api.mjs';
 import { extractFeishuDocLinks, readFeishuDoc } from './lib/feishu-docs.mjs';
-import { buildMultimodalPrompt, downloadMessageAttachments, extractInboundMessage, fetchQuotedMessageContext, maintainRuntimeStorage } from './lib/media.mjs';
+import { buildMultimodalPrompt, downloadMessageAttachments, extractInboundMessage, fetchQuotedMessageContext, formatAttachmentFailureHint, maintainRuntimeStorage } from './lib/media.mjs';
 import { computePluginCodeHash, consumePendingRestartNotice, createBackupSnapshot } from './lib/self-ops.mjs';
 import { installTimestampedConsole, maskIdentifier } from './lib/io-utils.mjs';
 import { enforceTempFullExpiry, formatHelpMarkdown, getOrCreateChatState, makeSessionKey, parseSessionKey, replySimpleCard, sendCardToTarget, stripMentions, toastCardResponse } from './lib/bridge-helpers.mjs';
@@ -114,7 +114,7 @@ async function handleIncomingMessage(rawEvent) {
     Promise.all(docLinks.map((l) => readFeishuDoc(client, l.url, { maxChars: 16000, domain: config.feishu.domain }).catch((e) => ({ url: l.url, error: e?.message || String(e) })))),
     attachments.length ? downloadMessageAttachments(client, { messageId, chatKey: chatId || openId, attachments }) : Promise.resolve({ downloaded: [], failed: [] }),
   ]);
-  if (attachments.length && !downloaded.length && !text && !quoted && !docs.length) return replyTracked({ title: '❌ 附件下载失败', template: 'red', markdown: `未能下载你发送的附件：\`${failed[0]?.error || '未知错误'}\`\n\n如提示无权限，请在飞书开放平台「权限管理」开通 **\`im:resource\`**（获取与上传图片或文件资源）并发布新版本。` });
+  if (attachments.length && !downloaded.length && !text && !quoted && !docs.length) return replyTracked({ title: '❌ 附件下载失败', template: 'red', markdown: `未能下载你发送的附件：\`${failed[0]?.error || '未知错误'}\`\n\n${formatAttachmentFailureHint(failed)}` });
 
   let pendingResult = { applied: false, prefix: '' };
   if (chatRow?.pendingCommand) updateState((ps) => { pendingResult = consumePendingCommand(getOrCreateChatState(ps, runKey, config), text, { hasAttachments: Boolean(attachments.length || downloaded.length) }); });

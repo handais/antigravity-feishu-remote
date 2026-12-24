@@ -64,9 +64,17 @@ if (args[0] !== 'acp') {
       send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: 'FakeACP', version: '1.6.0' } } });
       return;
     }
-    if (method === 'session/new' || method === 'session/resume') {
+    if (method === 'session/new' || method === 'session/resume' || method === 'session/load') {
       if (method === 'session/resume' && params.sessionId === 'stale-deleted-conv') {
         send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'session "stale-deleted-conv" not found' } });
+        return;
+      }
+      if (method === 'session/resume' && params.sessionId === 'needs-load-conv') {
+        send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Failed to read session needs-load-conv; retry, or load it with session/load' } });
+        return;
+      }
+      if ((method === 'session/resume' || method === 'session/load') && params.sessionId === 'unreadable-deleted-conv') {
+        send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Failed to read session unreadable-deleted-conv; retry, or load it with session/load' } });
         return;
       }
       const sid = params.sessionId || ('acp-sess-' + (++seq));
@@ -197,7 +205,8 @@ describe('ACP high-performance hybrid engine & official alignments', () => {
     });
     const card1Json = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
     assert.ok(card1Json.includes('acp_ok[auto|gemini-4-neon|low]: hello chat1'));
-    assert.ok(card1Json.includes('⚡ ACP 极速复用'));
+    assert.ok(card1Json.includes("<text_tag color='blue'>⚡ ACP</text_tag>"));
+    assert.ok(card1Json.includes('Neon'));
 
     // Models cache is already seeded in <1ms without spawning `agy models`!
     const t0 = performance.now();
@@ -482,6 +491,34 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-l
     assert.ok(staleCardJson.includes('已自动重置失效会话'));
     assert.notEqual(loadState().chats.oc_stale_acp.conversationId, 'stale-deleted-conv');
 
+    // 3a-1. ACP session/resume returns "Failed to read session ...; retry, or load it with session/load" -> transparent session/load fallback preserves session!
+    saveState({
+      ...loadState(),
+      chats: {
+        ...loadState().chats,
+        oc_load_fallback: { conversationId: 'needs-load-conv', cwd: env.workDir, mode: 'auto', recentConversations: [] },
+        oc_unreadable_reset: { conversationId: 'unreadable-deleted-conv', cwd: env.workDir, mode: 'auto', recentConversations: [] },
+      },
+    });
+    await runner.executePrompt({
+      text: 'via session load', displayPreview: 'via session load',
+      chatId: 'oc_load_fallback', openId: 'ou_test_owner', messageId: 'om_lf1', sessionKey: 'oc_load_fallback', config: loadConfig(),
+    });
+    const loadCardJson = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
+    assert.ok(loadCardJson.includes('via session load'), `Expected session/load fallback success, got: ${loadCardJson}`);
+    assert.equal(loadState().chats.oc_load_fallback.conversationId, 'needs-load-conv');
+    assert.equal(loadCardJson.includes('已自动重置失效会话'), false);
+
+    // 3a-2. Both session/resume and session/load fail with "Failed to read session" -> auto-resets stale session seamlessly!
+    await runner.executePrompt({
+      text: 'auto reset unreadable', displayPreview: 'auto reset unreadable',
+      chatId: 'oc_unreadable_reset', openId: 'ou_test_owner', messageId: 'om_ur1', sessionKey: 'oc_unreadable_reset', config: loadConfig(),
+    });
+    const unreadableCardJson = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
+    assert.ok(unreadableCardJson.includes('auto reset unreadable'), `Expected fresh ACP session recovery, got: ${unreadableCardJson}`);
+    assert.ok(unreadableCardJson.includes('已自动重置失效会话'));
+    assert.notEqual(loadState().chats.oc_unreadable_reset.conversationId, 'unreadable-deleted-conv');
+
     // 3b. Resetting model & effort back to default on an already-loaded ACP session restores defaultModel/defaultEffort
     const stReset = loadState();
     stReset.chats.oc_stale_acp.model = '';
@@ -500,6 +537,25 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-l
       chatId: 'oc_async_handoff', openId: 'ou_test_owner', messageId: 'om_ah1', sessionKey: 'oc_async_handoff', config: loadConfig(),
     });
     assert.equal(runner.hasPersistentSession('oc_async_handoff'), true, 'ACP turn invoking schedule must hand off keepalive to sessionPool');
+    const handoffCardJson = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
+    assert.ok(handoffCardJson.includes("<text_tag color='green'>🟢 保活(定时)</text_tag>"));
+
+    // 4b. Stale persistentSession with no live pool/subagent/schedule auto-clears and returns straight to ACP
+    saveState({
+      ...loadState(),
+      chats: {
+        ...loadState().chats,
+        oc_stale_keepalive: { conversationId: '', cwd: env.workDir, mode: 'full', model: 'gemini-4-neon', persistentSession: true, recentConversations: [] },
+      },
+    });
+    await runner.executePrompt({
+      text: 'normal follow-up', displayPreview: 'normal follow-up',
+      chatId: 'oc_stale_keepalive', openId: 'ou_test_owner', messageId: 'om_sk1', sessionKey: 'oc_stale_keepalive', config: loadConfig(),
+    });
+    assert.equal(loadState().chats.oc_stale_keepalive.persistentSession, false, 'Stale persistentSession must auto-clear when no async activity exists');
+    const recoveredAcpJson = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
+    assert.ok(recoveredAcpJson.includes("<text_tag color='blue'>⚡ ACP</text_tag>"), `Expected auto-return to ACP, got: ${recoveredAcpJson}`);
+    assert.equal(recoveredAcpJson.includes('保活'), false);
 
     // 5. Aborting a turn while ACP permission card is pending patches the card to expired state
     const permTurn = runner.executePrompt({

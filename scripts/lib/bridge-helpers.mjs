@@ -152,17 +152,55 @@ export function buildSessionsCard(chatState, { state = null, sessionKey = '', sc
     return buildCard({ title: hasG ? (isTopic ? '🗂️ 最近会话 · 本话题' : '🗂️ 最近会话 · 本窗口') : '🗂️ 最近会话', template: 'grey', markdown: hasG ? `${isTopic ? '当前话题楼' : '当前窗口'}还没有飞书历史会话记录，可点击 **📱 全部飞书** 查看其他话题/私聊会话，或点 **💻 电脑对话** 扫描本机历史对话。` : '当前聊天还没有飞书历史会话记录，可点击下方按钮扫描电脑端历史对话。', buttonRows: [tabRow, [...(hasG ? [{ label: '🆕 新对话', value: { cmd: 'new', inplace: true } }] : []), { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } }]] });
   }
   const lines = [...list.map((it, i) => `${i + 1}. \`${it.id.slice(0, 8)}\`${nScope === 'all' && it.sourceLabel ? ` [${it.sourceLabel}]` : ''}${it.id === chatState?.conversationId ? ' ✅(当前)' : ''} — ${sanitizeForFeishuMarkdown(it.summary || '(无摘要)')}`), '', nScope === 'all' ? '点击下方按钮直接切换（或发送 `/use 序号`），点 **💻 电脑对话** 可扫描并接管本机 CLI / 桌面端会话。' : '点击下方按钮直接切换（或发送 `/use 序号`），点 **📱 全部飞书** 可查看跨话题/私聊会话。'];
-  const btns = list.slice(0, 6).map((it, i) => ({ label: `${i + 1}. ${(it.summary || it.id.slice(0, 8)).slice(0, 10)}`, type: it.id === chatState?.conversationId ? 'primary' : 'default', value: { cmd: 'use', arg: it.id, scope: nScope, inplace: true } }));
-  return buildCard({ title: `🗂️ 最近会话 · ${nScope === 'all' ? '全部飞书' : isTopic ? '本话题' : '本窗口'}（最多 10 条）`, template: 'blue', markdown: lines.join('\n'), buttonRows: [tabRow, ...chunkButtons(btns, 3), [{ label: '🆕 新对话', value: { cmd: 'new', inplace: true } }, { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } }]] });
+  const btns = list.slice(0, 8).map((it, i) => { const raw = String(it.summary || it.id.slice(0, 8)).replace(/\s+/g, ' ').trim(); return { label: `${i + 1}. ${raw.length > 12 ? `${raw.slice(0, 11)}…` : raw}`, type: it.id === chatState?.conversationId ? 'primary' : 'default', value: { cmd: 'use', arg: it.id, scope: nScope, inplace: true } }; });
+  return buildCard({ title: `🗂️ 最近会话 · ${nScope === 'all' ? '全部飞书' : isTopic ? '本话题' : '本窗口'}（最多 10 条）`, template: 'blue', markdown: lines.join('\n'), buttonRows: [tabRow, ...chunkButtons(btns, 2), [{ label: '🆕 新对话', value: { cmd: 'new', inplace: true } }, { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } }]] });
 }
 
-export const parseModelLine = (line) => { const p = String(line || '').split(/\t+/).map((s) => s.trim()).filter(Boolean); return p.length >= 2 ? { id: p[0], label: p[1] } : { id: String(line || '').trim().split(/\s+/)[0] || '', label: String(line || '').trim() }; };
-export function buildModelsCard(modelLines, currentModel = '') {
-  const parsed = modelLines.map(parseModelLine).filter((m) => m.id), picked = [];
-  for (const id of ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-helium', 'gemini-helium-medium', 'gemini-helium-high', 'gemini-4-neon', 'gemini-4-neon-high', 'gemini-4-carbon', 'gemini-4-carbon-high', 'claude-sonnet-5-5']) { const f = parsed.find((m) => m.id === id); if (f && picked.length < 6) picked.push(f); }
-  for (const it of parsed) if (picked.length < 6 && !picked.some((p) => p.id === it.id)) picked.push(it);
-  const btns = [{ label: 'default (CLI 默认)', type: !currentModel ? 'primary' : 'default', value: { cmd: 'model', arg: 'default', inplace: true } }, ...picked.map((m) => ({ label: m.label.length > 18 ? `${m.label.slice(0, 16)}…` : m.label, type: currentModel === m.id ? 'primary' : 'default', value: { cmd: 'model', arg: m.id, inplace: true } }))];
-  return buildCard({ title: '🧠 本机可用模型', template: 'blue', markdown: parsed.length ? [`当前模型：\`${currentModel || 'default (随 CLI 配置)'}\``, '', ...parsed.map((m) => `- \`${m.id}\` (${m.label})`)].join('\n') : '未查询到可用模型。', buttonRows: [...chunkButtons(btns, 2), [{ label: '📊 查看额度', value: { cmd: 'usage', inplace: true } }, { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } }]] });
+export const parseModelLine = (line) => { const raw = String(line || '').trim(), p = raw.split(/\t+|\s{2,}/).map((s) => s.trim()).filter(Boolean); return p.length >= 2 ? { id: p[0], label: p[1] } : { id: raw.split(/\s+/)[0] || '', label: raw }; };
+const MODEL_EFFORT_CAP = { xhigh: 'XHigh', high: 'High', medium: 'Medium', low: 'Low', max: 'Max', none: 'None' };
+const MODEL_EFFORT_ORDER = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const MODEL_EFFORT_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)$/i;
+const LABEL_EFFORT_SUFFIX_RE = /\s*\((none|low|medium|high|xhigh|max)\)\s*$/i;
+export const stripModelEffortSuffix = (id) => { const s = String(id || '').trim(), m = s.match(MODEL_EFFORT_SUFFIX_RE); return m ? s.slice(0, -m[0].length) : s; };
+export function formatModelDisplayName(id, label = '') {
+  const rawId = String(id || '').trim(), rawLbl = String(label || '').trim();
+  if (rawLbl && rawLbl !== rawId) return rawLbl;
+  const clean = rawId.replace(/^models\//i, '');
+  const orch = clean.match(/^gemini-pro-orchestrator(?:-(.+))?$/i);
+  if (orch) { const suf = orch[1] ? orch[1].split('-').map((w) => w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : '').join('-') : ''; return suf ? `Orch (${suf})` : 'Orchestrator'; }
+  const gem = clean.match(/^gemini-(?:(\d+(?:\.\d+)?)-)?(neon|carbon|helium|hydrogen|argon)(?:-(xhigh|high|medium|low|max|none))?$/i);
+  if (gem) { const ver = gem[1] ? `${gem[1]} ` : '', fam = gem[2][0].toUpperCase() + gem[2].slice(1).toLowerCase(), eff = gem[3] ? ` (${MODEL_EFFORT_CAP[gem[3].toLowerCase()] || gem[3]})` : ''; return `Gemini ${ver}${fam}${eff}`; }
+  const claude = clean.match(/^claude-(opus|sonnet|haiku)-(\d+)[-.](\d+)(?:-(xhigh|high|medium|low|max|none))?$/i);
+  if (claude) { const tier = claude[1][0].toUpperCase() + claude[1].slice(1).toLowerCase(), eff = claude[4] ? ` (${MODEL_EFFORT_CAP[claude[4].toLowerCase()] || claude[4]})` : ''; return `Claude ${tier} ${claude[2]}.${claude[3]}${eff}`; }
+  const gpt = clean.match(/^gpt-(.+)$/i);
+  if (gpt) return `GPT-${gpt[1]}`;
+  return clean;
+}
+const formatModelButtonLabel = (text, max = 18) => { const s = String(text || '').trim().replace(/^Orchestrator\s*\(/i, 'Orch ('); return s.length <= max ? s : `${s.slice(0, Math.max(6, max - 8))}…${s.slice(-7)}`; };
+export function foldModelsByBase(modelLines) {
+  const map = new Map();
+  for (const raw of Array.isArray(modelLines) ? modelLines : []) {
+    const parsed = parseModelLine(raw); if (!parsed.id) continue;
+    const m = parsed.id.match(MODEL_EFFORT_SUFFIX_RE), baseId = m ? parsed.id.slice(0, -m[0].length) : parsed.id, eff = m ? m[1].toLowerCase() : '';
+    const cleanedLbl = parsed.label && parsed.label !== parsed.id ? parsed.label.replace(LABEL_EFFORT_SUFFIX_RE, '').trim() : '';
+    let entry = map.get(baseId);
+    if (!entry) { entry = { id: baseId, label: cleanedLbl, efforts: [] }; map.set(baseId, entry); }
+    else if (!entry.label && cleanedLbl) entry.label = cleanedLbl;
+    if (eff && !entry.efforts.includes(eff)) entry.efforts.push(eff);
+  }
+  const out = [];
+  for (const it of map.values()) { it.efforts.sort((a, b) => MODEL_EFFORT_ORDER.indexOf(a) - MODEL_EFFORT_ORDER.indexOf(b)); out.push(it); }
+  return out;
+}
+export function buildModelsCard(modelLines, currentModel = '', currentEffort = '') {
+  const folded = foldModelsByBase(modelLines), picked = [], activeBase = stripModelEffortSuffix(currentModel);
+  for (const id of ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'claude-opus-5-5', 'claude-sonnet-5-5']) { const f = folded.find((m) => m.id === id); if (f && picked.length < 16) picked.push(f); }
+  for (const it of folded) if (picked.length < 16 && !picked.some((p) => p.id === it.id)) picked.push(it);
+  const topRow = [{ label: 'default (CLI 默认)', type: !currentModel ? 'primary' : 'default', value: { cmd: 'model', arg: 'default', inplace: true } }, { label: '🎛️ 推理强度', value: { cmd: 'effort_menu', inplace: true } }];
+  const modelBtns = picked.map((m) => ({ label: formatModelButtonLabel(formatModelDisplayName(m.id, m.label)), type: activeBase === m.id ? 'primary' : 'default', value: { cmd: 'model', arg: m.id, inplace: true } }));
+  const mdLines = folded.map((m) => { const disp = formatModelDisplayName(m.id, m.label), effTag = m.efforts.length ? ` · \`${m.efforts.join('/')}\`` : ''; return disp && disp !== m.id ? `- \`${m.id}\`（${disp}）${effTag}` : `- \`${m.id}\`${effTag}`; });
+  const headerLines = [`- **当前模型**：\`${currentModel || 'default (随 CLI 配置)'}\``, `- **推理强度**：\`${currentEffort || 'default (随 CLI 配置)'}\`（与模型分开设置，点下方 **🎛️ 推理强度** 调整）`];
+  return buildCard({ title: `🧠 本机可用模型（共 ${folded.length} 个）`, template: 'blue', markdown: folded.length ? [...headerLines, '', ...mdLines].join('\n') : '未查询到可用模型。', buttonRows: [topRow, ...chunkButtons(modelBtns, 2), [{ label: '📊 查看额度', value: { cmd: 'usage', inplace: true } }, { label: '⬅️ 返回面板', value: { cmd: 'panel', inplace: true } }]], footer: '模型与推理强度已解耦；也可直接发送 /model <模型名> 或 /effort <强度>' });
 }
 
 export const buildCurrentOpsCard = ({ bootCodeHash = '', checkResult = null, isRunning = false, confirmSnapshot = null } = {}) => buildOpsCard({ snapshots: listBackupSnapshots(), currentHash: computePluginCodeHash(), runningHash: bootCodeHash, checkResult, isRunning, confirmSnapshot });

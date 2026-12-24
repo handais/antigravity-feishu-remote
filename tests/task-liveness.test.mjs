@@ -22,19 +22,24 @@ const {
   readTranscriptCommandTelemetry,
 } = await import('../scripts/lib/command-boards.mjs');
 const { isSlashCommandPrintPrompt, parseAgyStreamLine } = await import('../scripts/lib/agy-runner.mjs');
-const { createAgySessionPool } = await import('../scripts/lib/agy-session-pool.mjs');
+const { createAgySessionPool, isAsyncWorkflowPrompt } = await import('../scripts/lib/agy-session-pool.mjs');
 const {
+  buildTurnFooter,
   createTaskRunner,
   createTurnUsageAccumulator,
+  formatCompactTurnUsage,
   formatLargeContextWarning,
+  formatShortModelName,
   formatTokenCount,
   formatToolStatusMarkdown,
+  formatTurnDuration,
   formatTurnHeartbeatText,
   formatUsageSummary,
   isDaemonToolParams,
   recordStepUsage,
   resolveContextTokenCount,
 } = await import('../scripts/lib/task-runner.mjs');
+const { renderFooterMarkdown } = await import('../scripts/lib/card-primitives.mjs');
 const { buildRunningTasksCard } = await import('../scripts/lib/feishu-api.mjs');
 const { handleSlashCommand } = await import('../scripts/lib/slash-commands.mjs');
 const { handleBotMenuEvent, handleCardAction } = await import('../scripts/lib/card-actions.mjs');
@@ -716,7 +721,11 @@ rl.on('close', () => process.exit(0));
     assert.equal(formatLargeContextWarning({ input_tokens: 15000, cache_read_tokens: 100000 }), '');
     assert.equal(
       formatLargeContextWarning({ input_tokens: 3000, cache_read_tokens: 375000 }),
-      '📦 上下文 378.0k（建议 /compact）',
+      '📦 上下文 378.0k',
+    );
+    assert.equal(
+      formatLargeContextWarning({ input_tokens: 3000, cache_read_tokens: 520000 }),
+      '⚠️ 上下文 523.0k',
     );
 
     const fakeScript = `
@@ -756,7 +765,7 @@ console.log(JSON.stringify({
     });
 
     const cardJson = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
-    assert.ok(cardJson.includes('📦 上下文 252.6k（建议 /compact）'));
+    assert.ok(cardJson.includes("<text_tag color='orange'>📦 上下文 252.6k</text_tag>"));
     assert.ok(cardJson.includes('🗜️ 压缩上下文'));
     assert.ok(cardJson.includes('"cmd":"run_agy_cmd"'));
     assert.ok(cardJson.includes('"arg":"/compact"'));
@@ -821,7 +830,7 @@ console.log(JSON.stringify({
       resultUsage: { input_tokens: 5000, total_tokens: 5200 },
     });
     assert.equal(fallbackCtx, 475000);
-    assert.equal(formatLargeContextWarning(fallbackCtx), '📦 上下文 475.0k（建议 /compact）');
+    assert.equal(formatLargeContextWarning(fallbackCtx), '📦 上下文 475.0k');
 
     // readTranscriptCommandTelemetry: parent/basename, call_mcp_tool ToolName, lastContextTokens
     const convId = 'conv-liveness-refined';
@@ -861,7 +870,7 @@ console.log(JSON.stringify({
     );
     const mcpTel = readTranscriptCommandTelemetry('conv-mcp-only', { now });
     assert.equal(mcpTel.lastToolName, 'call_mcp_tool');
-    assert.equal(mcpTel.lastToolSummary, 'click');
+    assert.equal(mcpTel.lastToolSummary, 'mac-control_peekaboo:click');
 
     const tel = readTranscriptCommandTelemetry(convId, { now });
     assert.equal(tel.lastContextTokens, 474000);
@@ -1207,7 +1216,7 @@ rl.on('line', (line) => {
     assert.equal(runner.hasPersistentSession('oc_warm_1'), true);
 
     const turn2CardJson = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
-    assert.ok(turn2CardJson.includes('⚡ 热池复用'));
+    assert.ok(turn2CardJson.includes("<text_tag color='wathet'>⚡ 热池</text_tag>"));
     assert.equal(turn2CardJson.includes('🔌 释放保活'), false);
 
     // /compact releases the warm process cleanly
@@ -1293,9 +1302,178 @@ console.log(JSON.stringify({
     });
 
     const doneJson = JSON.stringify(calls.cardkitUpdates.at(-1)?.card || {});
-    assert.ok(doneJson.includes('Token 5.7k (4.5k→1.2k)'), `Expected per-turn Token summary, got: ${doneJson}`);
-    assert.ok(doneJson.includes('📦 上下文 424.5k（建议 /compact）'), `Expected per-step context warning, got: ${doneJson}`);
+    assert.ok(doneJson.includes("<text_tag color='orange'>📦 上下文 424.5k</text_tag>"), `Expected per-step context pill, got: ${doneJson}`);
+    assert.ok(doneJson.includes('出1.2k (缓存99%)'), `Expected compact cache-aware usage meta, got: ${doneJson}`);
     assert.equal(doneJson.includes('14501.5k'), false);
     assert.equal(doneJson.includes('14.5M'), false);
+  });
+
+  it('renders Style 1 native text_tag pill footers, short model names, >60s durations, cache %, and HTML-safe escaping', () => {
+    assert.equal(formatShortModelName('gemini-4-neon-high'), 'Neon-High');
+    assert.equal(formatShortModelName('gemini-4-carbon'), 'Carbon');
+    assert.equal(formatShortModelName('gemini-helium'), 'Helium');
+    assert.equal(formatShortModelName('gemini-pro-orchestrator-neon'), 'Orch-Neon');
+    assert.equal(formatShortModelName('gemini-pro-orchestrator'), 'Orchestrator');
+    assert.equal(formatShortModelName('claude-opus-5-5-high'), 'Opus-5.5-High');
+    assert.equal(formatShortModelName('gpt-5.2'), 'GPT-5.2');
+    assert.equal(formatShortModelName('default'), '');
+
+    assert.equal(formatTurnDuration(30_200), '30.2s');
+    assert.equal(formatTurnDuration(125_000), '2m 5s');
+
+    // Large context pill deduplicates input and highlights output + cache hit %
+    assert.equal(
+      formatCompactTurnUsage({ input_tokens: 415_700, output_tokens: 1_200, cache_read_tokens: 411_000, total_tokens: 416_900 }, { contextTokens: 415_500, hasContextPill: true }),
+      '出1.2k (缓存99%)',
+    );
+    // Normal context retains compact input->output
+    assert.equal(
+      formatCompactTurnUsage({ input_tokens: 4_500, output_tokens: 1_200, cache_read_tokens: 0 }, { contextTokens: 4_500, hasContextPill: false }),
+      '4.5k→1.2k',
+    );
+
+    const richFooter = buildTurnFooter({
+      elapsedMs: 30_200,
+      toolsCount: 3,
+      usage: { input_tokens: 415_700, output_tokens: 1_200, cache_read_tokens: 411_000, total_tokens: 416_900 },
+      contextTokens: 520_000,
+      engine: 'acp',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      modeText: 'full(余18m)',
+      cwd: '/tmp/feishu-remote',
+      conversationId: 'conv1234abcd',
+    });
+    const rendered = renderFooterMarkdown(richFooter);
+    assert.ok(rendered.includes("<text_tag color='blue'>⚡ ACP</text_tag>"));
+    assert.ok(rendered.includes("<text_tag color='red'>⚠️ 上下文 520.0k</text_tag>"));
+    assert.ok(rendered.includes("<text_tag color='neutral'>⏱️ 30.2s</text_tag>"));
+    assert.ok(rendered.includes("<text_tag color='neutral'>🔧 3次</text_tag>"));
+    assert.ok(rendered.includes("<font color='grey'>Neon-High · full(余18m) · 出1.2k (缓存99%) · feishu-remote · conv1234</font>"));
+
+    // Unknown tag colors fall back to neutral and raw angle brackets are escaped
+    const escaped = renderFooterMarkdown({ tags: [{ color: 'evil', text: '<script>' }], meta: 'a < b > c' });
+    assert.equal(escaped, "<text_tag color='neutral'>&lt;script&gt;</text_tag>\n<font color='grey'>a &lt; b &gt; c</font>");
+  });
+
+  it('surfaces explicit timeout card instead of SIGTERM stderr error: interrupted, and defers timeout while schedule is active', async () => {
+    assert.equal(isAsyncWorkflowPrompt('没事，你帮我盯一下吧，晚上 如果跑 failed 了，帮我 debug 一下是什么问题？'), true);
+
+    const fakeScript = `
+import readline from 'node:readline';
+process.on('SIGTERM', () => {
+  process.stderr.write('error: interrupted\\n');
+  process.exit(1);
+});
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  const text = String(msg?.message?.content || '');
+  console.log(JSON.stringify({ event: 'init', conversation_id: text.includes('sched') ? 'conv-sched-defer' : 'conv-timeout-msg' }));
+  if (text.includes('sched')) {
+    console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, step_type: 'tool', state: 'ACTIVE', tool_name: 'schedule', tool_info: { name: 'schedule', parameters: { CronExpression: '15 * * * *' } } } }));
+    setTimeout(() => {
+      console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-sched-defer', status: 'SUCCESS', response: 'overnight watch completed', duration_seconds: 1.4 } }));
+    }, 1400);
+  }
+  // otherwise hang until SIGTERM timeout
+});
+`;
+    const fakeBin = createFakeAgyBin(env.root, fakeScript);
+    const baseCfg = loadConfig();
+    const shortCfg = { ...baseCfg, agy: { ...baseCfg.agy, bin: fakeBin, engine: 'stream-json', warmSessionPool: true, timeoutSeconds: 1 } };
+    saveState({
+      chats: {
+        oc_timeout_ui: { conversationId: '', cwd: env.workDir, mode: 'full', recentConversations: [] },
+        oc_sched_defer: { conversationId: '', cwd: env.workDir, mode: 'full', recentConversations: [] },
+      },
+      lastP2pChatByOpenId: { ou_test_owner: 'oc_timeout_ui' },
+    });
+
+    const { client, calls } = createMockFeishuClient();
+    const runner = createTaskRunner({
+      client,
+      activeRuns: new Map(),
+      chatQueues: new Map(),
+      lastTaskByChat: new Map(),
+    });
+    activeRunners.push(runner);
+
+    // 1. Plain hung turn times out -> orange ⏱️ 执行超时 card + ♾️ 本会话不限时 button (NOT masked by error: interrupted)
+    await runner.executePrompt({
+      text: 'hang forever',
+      displayPreview: 'hang forever',
+      chatId: 'oc_timeout_ui',
+      openId: 'ou_test_owner',
+      messageId: 'om_to_1',
+      sessionKey: 'oc_timeout_ui',
+      config: shortCfg,
+    });
+    const toCard = calls.cardkitUpdates.at(-1)?.card || {};
+    const toJson = JSON.stringify(toCard);
+    assert.equal(toCard.header?.template, 'orange');
+    assert.ok(toCard.header?.title?.content?.includes('执行超时'));
+    assert.ok(toJson.includes('Turn timed out after 1s'));
+    assert.equal(toJson.includes('error: interrupted'), false, 'Timeout card must not be masked by SIGTERM stderr error: interrupted');
+    assert.ok(toJson.includes('♾️ 本会话不限时'));
+    assert.ok(toJson.includes('"cmd":"timeout_set"'));
+
+    // 2. Turn that invokes schedule defers timeout past 250ms and succeeds at 450ms
+    await runner.executePrompt({
+      text: 'run sched watch',
+      displayPreview: 'run sched watch',
+      chatId: 'oc_sched_defer',
+      openId: 'ou_test_owner',
+      messageId: 'om_to_2',
+      sessionKey: 'oc_sched_defer',
+      config: shortCfg,
+    });
+    const schedCard = calls.cardkitUpdates.at(-1)?.card || {};
+    const schedJson = JSON.stringify(schedCard);
+    assert.ok(schedJson.includes('overnight watch completed'), `Expected deferred schedule turn to complete, got: ${schedJson}`);
+    assert.equal(schedCard.header?.title?.content?.includes('执行超时'), false);
+  });
+
+  it('inserts timestamped dividers across multi-step schedule wakeups, routes natural-language watch prompts to async pool, and hints parallel topics when queued behind schedule', async () => {
+    const { formatStreamStepSeparator } = await import('../scripts/lib/task-runner.mjs');
+    const { buildQueuedCard } = await import('../scripts/lib/feishu-cards.mjs');
+
+    // Trailing single newline must still receive clean paragraph break
+    const shortSep = formatStreamStepSeparator({ prevText: '任务 #101 已提交。\n', gapMs: 5_000, now: new Date(2026, 11, 24, 18, 22).getTime() });
+    assert.equal(shortSep.insertedTimeDivider, false);
+    assert.equal(shortSep.text, '任务 #101 已提交。\n\n');
+
+    // Long gap (>=30s, e.g. schedule wakeup) inserts clean horizontal rule + HH:MM timestamp header
+    const longSep = formatStreamStepSeparator({ prevText: '任务 #101 已提交。\n', gapMs: 360_000, now: new Date(2026, 11, 24, 18, 22).getTime() });
+    assert.equal(longSep.insertedTimeDivider, true);
+    assert.equal(longSep.text, '任务 #101 已提交。\n\n---\n🕒 **18:22 进展更新**\n\n');
+
+    // Natural-language build/log watch prompts route to async sessionPool so same-topic stays non-blocking
+    assert.equal(isAsyncWorkflowPrompt('5分钟后复查一下 log 和构建状态'), true);
+    assert.equal(isAsyncWorkflowPrompt('帮我盯着这个构建跑完'), true);
+    assert.equal(isAsyncWorkflowPrompt('定时复查回归测试进度'), true);
+    assert.equal(isAsyncWorkflowPrompt('帮我修一下这个 bug'), false);
+
+    // Queued card behind a schedule turn explains how to run in parallel via a new topic
+    const qCard = buildQueuedCard({ position: 1, queueId: 'q-1', promptPreview: '顺便查一下另一个日志', runningPreview: 'CI 构建定时巡检', isScheduleWait: true });
+    const qMd = qCard.body.elements[0].content;
+    assert.ok(qMd.includes('另开一个新话题楼'), `Expected parallel new-topic hint, got: ${qMd}`);
+
+    // summarizeToolParameters must format call_mcp_tool cleanly and never emit [object Object]
+    const { summarizeToolParameters } = await import('../scripts/lib/agy-runner.mjs');
+    const mcpSum = summarizeToolParameters('call_mcp_tool', { Arguments: { app: 'VNC Viewer', text: 'ls' }, ServerName: 'mac-control_peekaboo', ToolName: 'paste' });
+    assert.equal(mcpSum, 'mac-control_peekaboo:paste (VNC Viewer)');
+    assert.equal(mcpSum.includes('[object Object]'), false);
+    const objSum = summarizeToolParameters('custom_tool', { Arguments: { nested: true } });
+    assert.equal(objSum.includes('[object Object]'), false);
+
+    // Active schedule tool renders friendly timer-waiting heartbeat instead of raw "(702s)"
+    const schedHb = formatTurnHeartbeatText({
+      startedAt: 1_000_000,
+      lastEventAt: 1_000_000 + 123_000,
+      now: 1_000_000 + 825_000,
+      toolEntries: [{ toolName: 'schedule', summary: 'Check nightly build job', done: false, startedAt: 1_000_000 + 123_000 }],
+    });
+    assert.ok(schedHb.includes('⏰ 等待定时唤醒（已等 11m 42s）'), `Expected friendly schedule wait heartbeat, got: ${schedHb}`);
   });
 });

@@ -7,7 +7,7 @@ import { normalizeAskQuestions } from './ask-question-bridge.mjs';
 
 const TRANSCRIPT_TAIL_BYTES = 1536 * 1024, PLANNER_NEEDLE = Buffer.from('PLANNER_RESPONSE');
 const SUMMARY_COLS = 'conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, nesting_depth, app_data_dir';
-const DB_POOL = new Map(), META_QUERY_CACHE = new Map(), LIST_QUERY_CACHE = new Map(), REPLY_CACHE = new Map();
+const DB_POOL = new Map(), META_QUERY_CACHE = new Map(), LIST_QUERY_CACHE = new Map(), REPLY_CACHE = new Map(), TURNS_CACHE = new Map();
 let cliNativeCache = { dir: '', stamp: '', ids: new Set() };
 
 export const getGeminiRoot = () => process.env.FEISHU_REMOTE_GEMINI_DIR || path.join(os.homedir(), '.gemini');
@@ -143,18 +143,24 @@ export function extractStopReplyPreview({ conversationId = '', transcriptPath = 
 
 export function extractTranscriptTurns(brainDir, { maxTurns = 6, maxCharsPerTurn = 400 } = {}) {
   if (!brainDir) return [];
-  const tp = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl'); if (!fs.existsSync(tp)) return [];
-  const limit = Math.max(1, maxTurns), rev = [];
+  const tp = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
+  let st; try { st = fs.statSync(tp, { bigint: true }); } catch { return []; }
+  const limit = Math.max(1, maxTurns), capChars = Math.max(32, Number(maxCharsPerTurn) || 400);
+  const stamp = `${st.ino}:${st.mtimeNs}:${st.size}`, cacheKey = `${tp}|${limit}|${capChars}`, hit = TURNS_CACHE.get(cacheKey);
+  if (hit && hit.stamp === stamp) return hit.val.map((t) => ({ ...t }));
+  const rev = [];
   try {
     scanTranscriptReverse(tp, (e) => {
       const type = String(e?.type || ''); if (type !== 'USER_INPUT' && type !== 'PLANNER_RESPONSE') return false;
       const cleaned = type === 'USER_INPUT' ? cleanUserInput(e.content) : [String(e.content || '').replace(/\s+/g, ' ').trim(), formatAskQs(e.tool_calls)].filter(Boolean).join('\n');
       if (!cleaned) return false;
-      rev.push({ role: type === 'USER_INPUT' ? 'user' : 'assistant', stepIndex: e.step_index ?? null, createdAt: String(e.created_at || ''), text: cleaned.length > maxCharsPerTurn ? `${cleaned.slice(0, maxCharsPerTurn)}...` : cleaned });
+      rev.push({ role: type === 'USER_INPUT' ? 'user' : 'assistant', stepIndex: e.step_index ?? null, createdAt: String(e.created_at || ''), text: cleaned.length > capChars ? `${cleaned.slice(0, capChars)}...` : cleaned });
       return rev.length >= limit;
     });
   } catch { return []; }
-  return rev.reverse();
+  const out = rev.reverse();
+  setBounded(TURNS_CACHE, cacheKey, { stamp, val: out }, 64);
+  return out.map((t) => ({ ...t }));
 }
 
 export function getDesktopSessionMetaMap(conversationIds = []) {
