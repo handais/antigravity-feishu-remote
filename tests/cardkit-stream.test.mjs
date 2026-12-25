@@ -5,6 +5,20 @@ import { createMockFeishuClient } from './helpers.mjs';
 const { createStreamingCardSession } = await import('../scripts/lib/cardkit-stream.mjs');
 
 describe('cardkit-stream fallback and rate-limit regressions', () => {
+  it('prioritizes first text over same-batch tool status without dropping the latest status', async () => {
+    const { client, calls } = createMockFeishuClient();
+    const session = await createStreamingCardSession(client, { messageId: 'om_batch', minWriteIntervalMs: 10 });
+    session.updateStatus('starting');
+    session.updateStatus('running');
+    session.updateStream('first text');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.deepEqual(calls.cardkitElements.map(e => [e.elementId, e.content]), [
+      ['md_stream', 'first text'],
+      ['md_status', 'running'],
+    ]);
+    await session.finish({ title: 'done', markdown: 'first text' });
+  });
+
   it('completes CardKit streaming happy path and splits multi-chunk replies', async () => {
     const { client, calls } = createMockFeishuClient();
     const session = await createStreamingCardSession(client, {
