@@ -136,13 +136,26 @@ export async function createStreamingCardSession(client, { messageId = '', reply
     if (!streamingActive || Date.now() - streamStartedAt >= STREAM_MAX_MS) { switchToLongRun(); return; }
     const el = Date.now() - Math.max(lastSchedAt, lastWriteAt);
     if (el < MIN_WRITE_MS) { if (!elTimer) { elTimer = setTimeout(() => { elTimer = null; flushElements(); }, MIN_WRITE_MS - el); elTimer.unref?.(); } return; }
-    const pickStream = streamDirty && (!statusDirty || lastEl === STATUS_ID);
+    const pickStream = streamDirty && (!statusDirty || lastEl !== STREAM_ID);
     lastSchedAt = Date.now();
     if (pickStream) { streamDirty = false; lastEl = STREAM_ID; void pushElement(STREAM_ID); } else { statusDirty = false; lastEl = STATUS_ID; void pushElement(STATUS_ID); }
     if ((statusDirty || streamDirty) && !elTimer) { elTimer = setTimeout(() => { elTimer = null; flushElements(); }, Math.max(1, MIN_WRITE_MS)); elTimer.unref?.(); }
   };
 
-  const sched = (isStream) => { if (closed) return; if (mode !== 'cardkit') return patchFlusher.markDirty(); if (!streamingActive) return longRunFlusher.markDirty(); if (isStream) streamDirty = true; else statusDirty = true; flushElements(); };
+  const sched = (isStream) => {
+    if (closed) return;
+    if (mode !== 'cardkit') return patchFlusher.markDirty();
+    if (!streamingActive) return longRunFlusher.markDirty();
+    // Let text in the same event batch take the first rate-limited write.
+    if (!isStream && !lastEl) {
+      if (!statusDirty) queueMicrotask(flushElements);
+      statusDirty = true;
+      return;
+    }
+    if (isStream) streamDirty = true;
+    else statusDirty = true;
+    flushElements();
+  };
 
   return {
     get mode() { return mode; }, get cardId() { return cardId; }, get replyMessageId() { return replyMessageId; },

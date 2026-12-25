@@ -90,17 +90,33 @@ const formatAskQs = (tcs) => { const qs = extractAskQs(tcs); return qs.length ? 
 
 function scanTranscriptReverse(tp, onEntry, { maxBytes = TRANSCRIPT_TAIL_BYTES, byteFilter = null } = {}) {
   const { size } = fs.statSync(tp); if (!size) return;
-  const minPos = Math.max(0, size - maxBytes), fd = fs.openSync(tp, 'r'); let pos = size, tailBuf = Buffer.alloc(0), chunkSize = 8192;
+  const minPos = Math.max(0, size - maxBytes), fd = fs.openSync(tp, 'r'); let pos = size, chunkSize = 8192;
   const runLine = (b) => { if (byteFilter && b.indexOf(byteFilter) < 0) return false; const t = b.toString('utf8').trim(); if (!t) return false; try { return onEntry(JSON.parse(t)) === true; } catch { return false; } };
+  // Keep fragments in reverse read order; join only when the line is complete.
+  const fragments = [];
+  const finishLine = (head) => {
+    if (!fragments.length) return head.length > 0 && runLine(head);
+    fragments.push(head);
+    const line = Buffer.concat(fragments.reverse());
+    fragments.length = 0;
+    return runLine(line);
+  };
   try {
     while (pos > minPos) {
       const readStart = Math.max(minPos, pos - chunkSize), readLen = pos - readStart, chunkBuf = Buffer.allocUnsafe(readLen), n = fs.readSync(fd, chunkBuf, 0, readLen, readStart);
       if (n <= 0) break;
-      const combined = tailBuf.length ? Buffer.concat([chunkBuf.subarray(0, n), tailBuf]) : chunkBuf.subarray(0, n); let lineEnd = combined.length;
-      while (lineEnd > 0) { const nl = combined.lastIndexOf(0x0a, lineEnd - 1); if (nl < 0) break; const lb = combined.subarray(nl + 1, lineEnd); lineEnd = nl; if (lb.length && runLine(lb)) return; }
-      tailBuf = combined.subarray(0, lineEnd); pos = readStart; chunkSize = 65536;
+      let lineEnd = n;
+      while (lineEnd > 0) {
+        const nl = chunkBuf.lastIndexOf(0x0a, lineEnd - 1);
+        if (nl < 0) break;
+        if (finishLine(chunkBuf.subarray(nl + 1, lineEnd))) return;
+        lineEnd = nl;
+      }
+      if (lineEnd) fragments.push(chunkBuf.subarray(0, lineEnd));
+      pos = readStart;
+      chunkSize = 65536;
     }
-    if (pos === 0 && tailBuf.length) runLine(tailBuf);
+    if (pos === 0 && fragments.length) finishLine(Buffer.alloc(0));
   } finally { fs.closeSync(fd); }
 }
 

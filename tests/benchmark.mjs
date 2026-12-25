@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -147,6 +148,18 @@ const brainDir = path.join(env.geminiDir, 'antigravity-cli', 'brain', convId);
 results.push(measureSync('transcript_latest_reply_4mb', 20, () => extractLatestAssistantReply(brainDir)));
 results.push(measureSync('transcript_telemetry_4mb_warm', 50, () => readTranscriptCommandTelemetry(convId)));
 
+// A large tool result follows the last reply. Append a row to invalidate the reply cache.
+const toolLog = path.join(env.root, 'tool-output.jsonl');
+fs.writeFileSync(toolLog, [
+  JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Last reply' }),
+  JSON.stringify({ type: 'GENERIC', content: 'x'.repeat(1024 * 1024) }),
+  '',
+].join('\n'));
+results.push(measureSync('latest_reply_after_1mib_tool_output', 100, () => {
+  fs.appendFileSync(toolLog, '{"type":"GENERIC"}\n');
+  assert.equal(extractLatestAssistantReply(toolLog)?.text, 'Last reply');
+}));
+
 // Bench 7: SQLite 1.3k rows + 300 .db files
 results.push(measureSync('sqlite_session_meta_2k', 50, () => {
   getDesktopSessionMeta('desk-sess-0500');
@@ -226,14 +239,12 @@ results.push(measureSync('preflight_warm_cached', 20, () => runPreflightCheck(pl
 if (process.platform !== 'win32') {
   results.push(measureSync('hook_wrapper_bridge_noop', 10, () => {
     execFileSync('/bin/sh', [path.join(pluginRoot, 'scripts/run-bridge-hook.cmd'), 'pre-tool-approval.mjs'], {
-      input: '{}',
       env: { ...process.env, FEISHU_REMOTE_BRIDGE_CHILD: '0' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   }));
   results.push(measureSync('hook_wrapper_stop_noop', 10, () => {
     execFileSync('/bin/sh', [path.join(pluginRoot, 'scripts/run-stop-hook.cmd'), 'stop-notify.mjs'], {
-      input: '{}',
       env: { ...process.env, FEISHU_REMOTE_BRIDGE_CHILD: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
