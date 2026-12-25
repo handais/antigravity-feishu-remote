@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { updateState } from './config.mjs';
+import { loadStateReadonly, updateState } from './config.mjs';
 import { buildCard, buildQueuedCard, chunkButtons, patchCard, replyCard } from './feishu-api.mjs';
 import { isSafeCliConversationId, runAgyTurn } from './agy-runner.mjs';
 import { createAgyAcpClient, isAcpUnsupportedError } from './agy-acp-client.mjs';
@@ -7,9 +7,9 @@ import { buildAcpPermissionCard } from './command-guard.mjs';
 import { getGeminiRoot } from './desktop-sessions.mjs';
 import { ASYNC_ORCHESTRATION_TOOLS, createAgySessionPool, isAsyncWorkflowPrompt } from './agy-session-pool.mjs';
 import { addMessageReaction, createStreamingCardSession, removeMessageReaction } from './cardkit-stream.mjs';
-import { enforceTempFullExpiry, formatTimeoutLabel, getOrCreateChatState, makeSessionKey, recordRecentConversation, resolveEffectiveTimeoutSeconds, sendCardToTarget } from './bridge-helpers.mjs';
+import { enforceTempFullExpiry, formatTimeoutLabel, getOrCreateChatState, makeSessionKey, recordRecentConversation, resolveChatStateSnapshot, resolveEffectiveTimeoutSeconds, sendCardToTarget } from './bridge-helpers.mjs';
 import { checkOriginDesktopDrift } from './mobile-handoff.mjs';
-import { detectTurnCommandBoard, formatCompactDuration, getActivePendingSchedule, hasAsyncSessionActivity, hasRunningChildSubagents, readTranscriptCommandTelemetry } from './command-boards.mjs';
+import { detectTurnCommandBoard, formatCompactDuration, getActivePendingSchedule, hasRunningChildSubagents, readTranscriptCommandTelemetry } from './command-boards.mjs';
 import { readFileTail } from './io-utils.mjs';
 
 export const DEFAULT_CONTEXT_WARN_TOKENS = 200_000;
@@ -31,12 +31,14 @@ export const shouldClearPendingHandoff = ({ hadConversationId, result } = {}) =>
 export const isDaemonToolParams = (p) => Boolean(p && typeof p === 'object' && (p.IsDaemon === true || String(p.IsDaemon || '').trim().toLowerCase() === 'true' || p.isDaemon === true));
 export const sanitizeRetryPayload = ({ queueReactionId: _q, ...rest }) => ({ ...rest, queueReactionId: '' });
 
-export function resolveStreamingBoardButtons({ promptText = '', conversationId = '' } = {}) {
+export function resolveStreamingBoardButtons({ promptText = '', conversationId = '', hasRunningSubagents = undefined, hasActiveSchedule = undefined } = {}) {
   const kind = detectTurnCommandBoard(promptText, []).kind;
   if (kind === 'schedule') return [BOARD_STREAM_BTN.schedule];
-  if (kind === 'swarm' || Boolean(conversationId && hasRunningChildSubagents(conversationId))) return [BOARD_STREAM_BTN.swarm];
+  const subs = hasRunningSubagents !== undefined ? Boolean(hasRunningSubagents) : Boolean(conversationId && hasRunningChildSubagents(conversationId));
+  if (kind === 'swarm' || subs) return [BOARD_STREAM_BTN.swarm];
   if (BOARD_STREAM_BTN[kind]) return [BOARD_STREAM_BTN[kind]];
-  if (conversationId && getActivePendingSchedule(conversationId)) return [BOARD_STREAM_BTN.schedule];
+  const sched = hasActiveSchedule !== undefined ? Boolean(hasActiveSchedule) : Boolean(conversationId && getActivePendingSchedule(conversationId));
+  if (sched) return [BOARD_STREAM_BTN.schedule];
   return [];
 }
 
@@ -216,8 +218,9 @@ export function formatStreamStepSeparator({ prevText = '', gapMs = 0, now = Date
 }
 
 function createTurnStreamTracker({ getSession, getConvId, getStatusMeta, heartbeatIntervalMs, onActivity }) {
-  const state = { toolEntries: [], modifiedFilesSet: new Set(), liveText: '', lastTextStepIndex: null, lastTextAt: 0, hasTimeDivider: false, lastStepUsage: null, turnUsage: createTurnUsageAccumulator(), streamFallbackSynced: false, startedAt: Date.now(), lastEventAt: Date.now(), heartbeatTimer: null };
+  const state = { toolEntries: [], modifiedFilesSet: new Set(), liveText: '', bufferedStreamHint: '', lastTextStepIndex: null, lastTextAt: 0, hasTimeDivider: false, lastStepUsage: null, turnUsage: createTurnUsageAccumulator(), streamFallbackSynced: false, startedAt: Date.now(), lastEventAt: Date.now(), heartbeatTimer: null };
   const clearHeartbeat = () => { if (state.heartbeatTimer) { clearInterval(state.heartbeatTimer); state.heartbeatTimer = null; } };
+  const emitStreamHint = (hint) => { const sess = getSession(); if (sess) sess.updateStream(hint); else state.bufferedStreamHint = hint; };
   const refreshStatus = (now = Date.now()) => {
     const sess = getSession(); if (!sess) return;
     const convId = String(getConvId() || '').trim(), tel = now - state.lastEventAt >= heartbeatIntervalMs && convId ? readTranscriptCommandTelemetry(convId, { maxTailBytes: 512 * 1024, now }) : null;
@@ -226,14 +229,14 @@ function createTurnStreamTracker({ getSession, getConvId, getStatusMeta, heartbe
     sess.updateStatus(formatToolStatusMarkdown({ ...getStatusMeta(), heartbeatText: formatTurnHeartbeatText({ startedAt: state.startedAt, lastEventAt: state.lastEventAt, toolEntries: state.toolEntries, transcriptTelemetry: tel, now, minSilenceMs: heartbeatIntervalMs }), toolEntries: state.toolEntries, transcriptTools: isFb ? (tel.recentTools || []) : [] }));
   };
   const startHeartbeat = () => { clearHeartbeat(); if (Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0) { state.heartbeatTimer = setInterval(() => { const now = Date.now(); if (now - state.lastEventAt >= heartbeatIntervalMs) refreshStatus(now); }, heartbeatIntervalMs); state.heartbeatTimer.unref?.(); } };
-  const resetAttempt = () => { state.liveText = ''; state.lastTextStepIndex = null; state.lastTextAt = 0; state.hasTimeDivider = false; state.lastStepUsage = null; state.turnUsage = createTurnUsageAccumulator(); state.streamFallbackSynced = false; state.toolEntries.length = 0; state.modifiedFilesSet.clear(); };
+  const resetAttempt = () => { state.liveText = ''; state.bufferedStreamHint = ''; state.lastTextStepIndex = null; state.lastTextAt = 0; state.hasTimeDivider = false; state.lastStepUsage = null; state.turnUsage = createTurnUsageAccumulator(); state.streamFallbackSynced = false; state.toolEntries.length = 0; state.modifiedFilesSet.clear(); };
   const ingestEvent = (evt) => {
     state.lastEventAt = Date.now(); onActivity?.(evt, state.lastEventAt);
     if (evt.kind !== 'result' && evt.usage && typeof evt.usage === 'object') { state.lastStepUsage = evt.usage; recordStepUsage(state.turnUsage, evt.usage, evt.stepIndex, { cumulative: Boolean(evt.cumulativeUsage) }); }
     if (evt.kind === 'tool_start') {
       const mod = extractModifiedFilePath(evt.toolName, evt.parameters, getStatusMeta().cwd); if (mod) state.modifiedFilesSet.add(mod);
       state.toolEntries.push({ stepIndex: evt.stepIndex, toolName: evt.toolName, summary: evt.summary || '', done: false, daemon: isDaemonToolParams(evt.parameters), startedAt: state.lastEventAt, durationSeconds: null });
-      if (String(evt.toolName || '').toLowerCase() === 'schedule' && !state.liveText.trim()) getSession()?.updateStream('_⏰ 正在等待定时任务唤醒，到点后将自动继续执行..._');
+      if (String(evt.toolName || '').toLowerCase() === 'schedule' && !state.liveText.trim()) emitStreamHint('_⏰ 正在等待定时任务唤醒，到点后将自动继续执行..._');
       refreshStatus(state.lastEventAt);
     } else if (evt.kind === 'tool_args') {
       const mod = extractModifiedFilePath(evt.toolName, evt.parameters, getStatusMeta().cwd); if (mod) state.modifiedFilesSet.add(mod);
@@ -244,7 +247,7 @@ function createTurnStreamTracker({ getSession, getConvId, getStatusMeta, heartbe
       else state.toolEntries.push({ stepIndex: evt.stepIndex, toolName: evt.toolName, summary: evt.summary || '', done: true, failed: evt.kind === 'tool_error', durationSeconds: evt.durationSeconds ?? null });
       refreshStatus(state.lastEventAt);
     } else if (evt.kind === 'step_update' && evt.stepType === 'checkpoint') {
-      if (String(evt.state || '').toUpperCase() === 'DONE' && !state.liveText.trim()) getSession()?.updateStream('✅ 原生 Checkpoint 已生成，正在完成收尾...');
+      if (String(evt.state || '').toUpperCase() === 'DONE' && !state.liveText.trim()) emitStreamHint('✅ 原生 Checkpoint 已生成，正在完成收尾...');
       refreshStatus(state.lastEventAt);
     } else if (evt.kind === 'text_delta') {
       if (state.lastTextStepIndex !== null && evt.stepIndex !== state.lastTextStepIndex && state.liveText.trim()) {
@@ -253,7 +256,7 @@ function createTurnStreamTracker({ getSession, getConvId, getStatusMeta, heartbe
         state.liveText = sep.text;
         if (sep.insertedTimeDivider) state.hasTimeDivider = true;
       }
-      state.lastTextStepIndex = evt.stepIndex; state.lastTextAt = state.lastEventAt; state.liveText += evt.textDelta; getSession()?.updateStream(state.liveText);
+      state.lastTextStepIndex = evt.stepIndex; state.lastTextAt = state.lastEventAt; state.bufferedStreamHint = ''; state.liveText += evt.textDelta; getSession()?.updateStream(state.liveText);
     }
   };
   return { state, clearHeartbeat, refreshStatus, startHeartbeat, resetAttempt, ingestEvent };
@@ -355,12 +358,19 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
     activeRuns.set(runKey, activeRunEntry);
 
     let chatState = { cwd: config?.agy?.defaultCwd || process.cwd(), mode: config?.agy?.defaultMode || 'auto', effort: config?.agy?.defaultEffort || '', model: config?.agy?.defaultModel || '', conversationId: '', fullExpiresAt: 0 };
-    let streamSession = null, tracker = null;
+    let streamSession = null, streamSessionPromise = null, turnFinished = false, tracker = null;
+    const ensureStreamSession = async () => streamSession || (streamSessionPromise ? (streamSession = await streamSessionPromise) : null);
     const targetCtx = { replyTarget, replyInThread, chatId, openId, runKey, threadRootId };
 
     try {
       let expiredTempFull = false;
-      updateState((s) => { const lc = getOrCreateChatState(s, runKey, config); if (enforceTempFullExpiry(s, lc).expired) { lc.persistentSession = false; expiredTempFull = true; } chatState = { ...lc }; });
+      const peekState = loadStateReadonly(), existingRow = peekState?.chats?.[runKey];
+      const needsExpiryPersist = Boolean(existingRow && existingRow.mode === 'full' && Number(existingRow.fullExpiresAt || 0) > 0 && Date.now() >= Number(existingRow.fullExpiresAt));
+      if (needsExpiryPersist) {
+        updateState((s) => { const lc = getOrCreateChatState(s, runKey, config); if (enforceTempFullExpiry(s, lc).expired) { lc.persistentSession = false; expiredTempFull = true; } chatState = { ...lc }; });
+      } else {
+        chatState = resolveChatStateSnapshot(peekState, runKey, config);
+      }
       activeRunEntry.cwd = chatState.cwd || ''; activeRunEntry.conversationId = chatState.conversationId || '';
       const startGen = Number(chatState.sessionGeneration || 0);
       if (expiredTempFull) sessionPool.release(runKey, { immediate: true, force: true });
@@ -381,7 +391,10 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       let actualEffort = chatState.effort || config?.agy?.defaultEffort || '', effortFallback = false;
       const getStatusMeta = () => ({ cwd: chatState.cwd, mode: effectiveMode, modeBadge, effort: actualEffort, isTempFull, remainMin, attachmentNote: !isCompact && pendingHandoff?.title ? `${attachmentNote ? `${attachmentNote} · ` : ''}${pendingHandoff.source === 'compact' ? '已注入压缩上下文摘要' : '已注入电脑端上下文'}（${pendingHandoff.title.slice(0, 20)}）` : attachmentNote });
 
-      const hasLiveAsync = hasAsyncSessionActivity(chatState.conversationId);
+      const initConvId = chatState.conversationId || '';
+      const hasSubsInit = Boolean(initConvId && hasRunningChildSubagents(initConvId));
+      const hasSchedInit = Boolean(initConvId && getActivePendingSchedule(initConvId));
+      const hasLiveAsync = hasSubsInit || hasSchedInit;
       if (chatState.persistentSession && !sessionPool.has(runKey) && !isAsyncWorkflowPrompt(text) && !hasLiveAsync) {
         chatState.persistentSession = false;
         updateState((s) => { const lc = getOrCreateChatState(s, runKey, config); if (Number(lc.sessionGeneration || 0) === startGen) lc.persistentSession = false; });
@@ -392,9 +405,6 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       const wantsAcp = String(config?.agy?.engine || 'acp').trim().toLowerCase() === 'acp';
       let useAcp = wantsAcp && !isAsync && !hasSettings && !sessionPool.has(runKey);
       const usePersistent = !isCompact && Boolean(config?.agy?.warmSessionPool !== false || sessionPool.has(runKey) || isAsync);
-
-      streamSession = await createStreamingCardSession(client, { messageId, replyTargetMessageId: replyTarget, replyInThread, chatId, openId, title: isCompact ? '🗜️ Antigravity 正在压缩上下文...' : '⏳ Antigravity 正在处理...', template: 'blue', initialStatus: formatToolStatusMarkdown({ ...getStatusMeta(), toolEntries: [] }), initialStream: isCompact ? '_正在调用 Antigravity 官方 `/compact` 生成原生 Checkpoint..._' : '_正在等待模型响应..._', footer: '点下方按钮或发送 /stop 可中止', stopButton: true, extraButtons: isCompact ? [] : resolveStreamingBoardButtons({ promptText: text, conversationId: chatState.conversationId }) });
-      recordSentThreads([streamSession.replyMessageId], { runKey, threadRootId, chatId });
 
       tracker = createTurnStreamTracker({
         getSession: () => streamSession, getConvId: () => activeRunEntry.conversationId || chatState.conversationId || '', getStatusMeta, heartbeatIntervalMs,
@@ -411,6 +421,19 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
         },
       });
       tracker.state.startedAt = tracker.state.lastEventAt = runStartedAt; tracker.startHeartbeat();
+
+      streamSessionPromise = createStreamingCardSession(client, { messageId, replyTargetMessageId: replyTarget, replyInThread, chatId, openId, title: isCompact ? '🗜️ Antigravity 正在压缩上下文...' : '⏳ Antigravity 正在处理...', template: 'blue', initialStatus: formatToolStatusMarkdown({ ...getStatusMeta(), toolEntries: [] }), initialStream: isCompact ? '_正在调用 Antigravity 官方 `/compact` 生成原生 Checkpoint..._' : '_正在等待模型响应..._', footer: '点下方按钮或发送 /stop 可中止', stopButton: true, extraButtons: isCompact ? [] : resolveStreamingBoardButtons({ promptText: text, conversationId: initConvId, hasRunningSubagents: hasSubsInit, hasActiveSchedule: hasSchedInit }) })
+        .then((sess) => {
+          streamSession = sess;
+          recordSentThreads([sess.replyMessageId], { runKey, threadRootId, chatId });
+          if (!turnFinished) {
+            if (tracker.state.toolEntries.length) tracker.refreshStatus();
+            if (tracker.state.liveText) sess.updateStream(tracker.state.liveText);
+            else if (tracker.state.bufferedStreamHint) sess.updateStream(tracker.state.bufferedStreamHint);
+          }
+          return sess;
+        })
+        .catch((err) => { console.error('[feishu-remote] createStreamingCardSession error:', err); return null; });
 
       const effTimeout = overrides.effectiveTimeoutSeconds, effCfg = effTimeout === (config?.agy?.timeoutSeconds ?? 3600) ? config : { ...config, agy: { ...(config?.agy || {}), timeoutSeconds: effTimeout } };
       const bridgeMeta = { chatId, openId, sessionKey: runKey, threadRootId, mode: effectiveMode };
@@ -434,16 +457,16 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
         const staleId = effConvId; staleReset = true; effConvId = ''; chatState.conversationId = ''; activeRunEntry.conversationId = ''; chatState.persistentSession = false;
         sessionPool.release(runKey); await acpClient.closeSession(staleId).catch(() => {});
         updateState((f) => { const t = getOrCreateChatState(f, runKey, config); if (t.conversationId === staleId) t.conversationId = ''; t.persistentSession = false; });
-        tracker.resetAttempt(); streamSession.updateStream(`_原会话 \`${staleId.slice(0, 8)}\` 已失效或被清理，已自动新开会话继续执行..._`); tracker.refreshStatus();
+        tracker.resetAttempt(); (await ensureStreamSession())?.updateStream(`_原会话 \`${staleId.slice(0, 8)}\` 已失效或被清理，已自动新开会话继续执行..._`); tracker.refreshStatus();
         result = await execAttempt(actualEffort);
       }
       const errBlob = `${result.stderr || ''}\n${result.error || ''}\n${result.finishedReason || ''}\n${result.response || ''}`;
       if (actualEffort && !result.aborted && result.status !== 'SUCCESS' && result.exitCode !== 0 && /--effort is not supported|invalid model selection/i.test(errBlob)) {
-        actualEffort = ''; effortFallback = true; tracker.resetAttempt(); streamSession.updateStream('_当前模型不支持指定推理强度，已自动回退 default 强度重试..._'); tracker.refreshStatus();
+        actualEffort = ''; effortFallback = true; tracker.resetAttempt(); (await ensureStreamSession())?.updateStream('_当前模型不支持指定推理强度，已自动回退 default 强度重试..._'); tracker.refreshStatus();
         result = await execAttempt('');
       }
       if (isTransientStartupRace(result) && !controller.signal.aborted) {
-        tracker.resetAttempt(); streamSession.updateStream('_检测到会话初始化瞬时冲突，1 秒后自动重试..._'); tracker.refreshStatus();
+        tracker.resetAttempt(); (await ensureStreamSession())?.updateStream('_检测到会话初始化瞬时冲突，1 秒后自动重试..._'); tracker.refreshStatus();
         await new Promise((r) => setTimeout(r, 1000));
         if (!controller.signal.aborted) result = await execAttempt(actualEffort);
       }
@@ -565,17 +588,23 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
         }
       }
 
+      turnFinished = true;
       tracker.clearHeartbeat();
-      try { recordSentThreads(await streamSession.finish({ title, template, markdown: body, footer, buttonRows: chunkButtons(buttons, 3), chatId, openId, replyTargetMessageId: replyTarget, replyInThread }), { runKey, threadRootId, chatId }); }
+      try {
+        const finalSess = await ensureStreamSession();
+        if (finalSess) recordSentThreads(await finalSess.finish({ title, template, markdown: body, footer, buttonRows: chunkButtons(buttons, 3), chatId, openId, replyTargetMessageId: replyTarget, replyInThread }), { runKey, threadRootId, chatId });
+      }
       catch (fe) { console.error('[feishu-remote] streamSession.finish error after turn completed:', fe); }
       if (usageTracker && !result.aborted) void usageTracker.refreshInBackground(config);
       if (messageId && !result.aborted && !isFailed && !isWaitingBg) void addMessageReaction(client, { messageId, emojiType: 'DONE' });
     } catch (err) {
+      turnFinished = true;
       console.error('[feishu-remote] executePrompt error:', err);
       const errButtons = chunkButtons([{ label: '🔄 重试', type: 'primary', value: { cmd: 'retry' } }, { label: '🆕 新对话', value: { cmd: 'new' } }, { label: '⚙️ 控制面板', value: { cmd: 'panel' } }, { label: '🧩 命令', value: { cmd: 'skills_menu' } }], 2);
       const errFooter = `目录 ${path.basename(chatState.cwd) || chatState.cwd}`;
       try {
-        if (streamSession) recordSentThreads(await streamSession.finish({ title: '❌ 调起 Antigravity 失败', template: 'red', markdown: String(err?.message || err), footer: errFooter, buttonRows: errButtons, chatId, openId, replyTargetMessageId: replyTarget, replyInThread }), { runKey, threadRootId, chatId });
+        const errSess = await ensureStreamSession();
+        if (errSess) recordSentThreads(await errSess.finish({ title: '❌ 调起 Antigravity 失败', template: 'red', markdown: String(err?.message || err), footer: errFooter, buttonRows: errButtons, chatId, openId, replyTargetMessageId: replyTarget, replyInThread }), { runKey, threadRootId, chatId });
         else await deliverCard({ ...targetCtx, card: buildCard({ title: '❌ 调起 Antigravity 失败', template: 'red', markdown: String(err?.message || err), footer: errFooter, buttonRows: errButtons }) });
       } catch (se) { console.error('[feishu-remote] Failed to deliver executePrompt error card:', se); }
     } finally {

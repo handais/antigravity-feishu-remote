@@ -36,13 +36,11 @@ export function writePrivateFileAtomic(filePath, content, { mode = 0o600, dirMod
 }
 
 function tryAcquireLockOnce(lockPath, token, staleLimit) {
-  let fd = null;
-  try { fd = fs.openSync(lockPath, 'wx', 0o600); fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`, 'utf8'); fs.closeSync(fd); return 'acquired'; }
+  try { fs.writeFileSync(lockPath, `${process.pid}\n${Date.now()}\n${token}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); return 'acquired'; }
   catch (err) {
-    if (fd !== null) try { fs.closeSync(fd); } catch {}
     if (err?.code === 'ENOENT') { ensuredPrivateDirs.clear(); ensureDir0700(path.dirname(lockPath), 0o700); return 'retry'; }
     if (err?.code !== 'EEXIST') throw err;
-    try { if (Date.now() - fs.statSync(lockPath).mtimeMs > staleLimit) { const sp = `${lockPath}.stale.${nextTag()}`; try { fs.renameSync(lockPath, sp); try { fs.unlinkSync(sp); } catch {} } catch {} return 'retry'; } } catch { return 'retry'; }
+    try { const st = fs.statSync(lockPath, { throwIfNoEntry: false }); if (!st || Date.now() - st.mtimeMs > staleLimit) { if (st) { const sp = `${lockPath}.stale.${nextTag()}`; try { fs.renameSync(lockPath, sp); try { fs.unlinkSync(sp); } catch {} } catch {} } return 'retry'; } } catch { return 'retry'; }
     return 'busy';
   }
 }

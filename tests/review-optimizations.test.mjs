@@ -326,4 +326,91 @@ rl.on('line', (line) => {
     });
     assert.equal(fs.existsSync(captureFile2), false);
   });
+
+  it('handles incremental reply append, partial line completion, in-place rewrite, and chunk-seam needles', () => {
+    const dir = path.join(env.root, 'inc-transcript', '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'transcript.jsonl');
+
+    // 1. Reply + appended GENERIC reuses cached reply accurately
+    fs.writeFileSync(file, `${JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'first-reply' })}\n`, 'utf8');
+    assert.equal(extractLatestAssistantReply(file)?.text, 'first-reply');
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'GENERIC', content: 'g'.repeat(12000) })}\n`, 'utf8');
+    assert.equal(extractLatestAssistantReply(file)?.text, 'first-reply');
+
+    // 2. Partial trailing PLANNER_RESPONSE completed in a subsequent append
+    fs.appendFileSync(file, '{"type":"PLANNER_RESPONSE","content":"split-', 'utf8');
+    assert.equal(extractLatestAssistantReply(file)?.text, 'first-reply');
+    fs.appendFileSync(file, 'completed"}\n', 'utf8');
+    assert.equal(extractLatestAssistantReply(file)?.text, 'split-completed');
+
+    // 3. In-place rewrite (same inode, larger size, changed content) invalidates incremental cache
+    const rewritten = `${JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'rewritten-reply' })}\n${JSON.stringify({ type: 'GENERIC', content: 'z'.repeat(20000) })}\n`;
+    fs.writeFileSync(file, rewritten, 'utf8');
+    assert.equal(extractLatestAssistantReply(file)?.text, 'rewritten-reply');
+
+    // 4. Needle PLANNER_RESPONSE straddling the 8192-byte reverse chunk seam
+    const seamFile = path.join(dir, 'seam-transcript.jsonl');
+    const padAfterNeedle = 'p'.repeat(8192 - 20);
+    const seamLine = `{"pad":"${'a'.repeat(400)}","type":"PLANNER_RESPONSE","content":"seam-hit-${padAfterNeedle}"}\n`;
+    fs.writeFileSync(seamFile, seamLine, 'utf8');
+    const seamRes = extractLatestAssistantReply(seamFile, { maxChars: 16000 });
+    assert.ok(seamRes?.text?.startsWith('seam-hit-'), 'needle crossing chunk boundary must still match');
+  });
+
+  it('fast-path filterSensitiveGitDiff preserves symlink, nested secret, and special filename protections', async () => {
+    const { filterSensitiveGitDiff } = await import('../scripts/lib/security.mjs');
+    const repo = path.join(env.root, 'sec-fast-repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const secretFile = path.join(repo, 'real.pem');
+    fs.writeFileSync(secretFile, 'PRIVATE\n', 'utf8');
+    fs.symlinkSync(secretFile, path.join(repo, 'src', 'innocent.js'));
+
+    const diff = [
+      'diff --git a/src/innocent.js b/src/innocent.js\n+LEAK_SYMLINK',
+      'diff --git a/.docker/config.json b/.docker/config.json\n+LEAK_DOCKER',
+      'diff --git a/.kube/config b/.kube/config\n+LEAK_KUBE',
+      'diff --git a/src/my_secret_keys.json b/src/my_secret_keys.json\n+LEAK_JSON',
+      'diff --git a/src/secrets.yaml b/src/secrets.yaml\n+LEAK_YAML',
+      'diff --git a/src/app.mjs b/src/app.mjs\n+SAFE_CODE',
+    ].join('\n');
+
+    const res = filterSensitiveGitDiff(diff, { cwd: repo });
+    assert.equal(res.skippedFiles.length, 5);
+    assert.equal(res.diff.includes('LEAK_'), false);
+    assert.ok(res.diff.includes('SAFE_CODE'));
+  });
+
+  it('overlaps streaming card creation with ACP runTurn and flushes early buffered deltas cleanly', async () => {
+    const { client, calls } = createMockFeishuClient();
+    const origCreate = client.cardkit.v1.card.create;
+    client.cardkit.v1.card.create = async (req) => {
+      await new Promise((r) => setTimeout(r, 40));
+      return origCreate(req);
+    };
+
+    const acpClient = {
+      isRunning: () => true,
+      async runTurn({ onEvent }) {
+        onEvent({ kind: 'tool_start', toolName: 'read_file', stepIndex: 1 });
+        onEvent({ kind: 'text_delta', textDelta: 'early-buffered-delta', stepIndex: 2 });
+        await new Promise((r) => setTimeout(r, 90));
+        return { conversationId: 'conv-overlap-1', response: 'early-buffered-delta', toolsUsed: ['read_file'], exitCode: 0, engine: 'acp' };
+      },
+      closeSession: async () => false,
+    };
+
+    const runner = createTaskRunner({ client, activeRuns: new Map(), chatQueues: new Map(), lastTaskByChat: new Map(), acpClient });
+    await runner.executePrompt({
+      text: 'overlap check',
+      chatId: 'oc_overlap_1',
+      openId: 'ou_test_owner',
+      messageId: 'om_overlap_1',
+      sessionKey: 'oc_overlap_1',
+      config: { ...loadConfig(), agy: { ...loadConfig().agy, engine: 'acp' } },
+    });
+
+    assert.ok(calls.cardkitElements.some((e) => e.elementId === 'md_stream' && e.content.includes('early-buffered-delta')));
+    assert.ok(calls.cardkitUpdates.some((u) => JSON.stringify(u.card).includes('early-buffered-delta')));
+  });
 });

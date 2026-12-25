@@ -20,6 +20,20 @@ export function stripMentions(text, mentions = []) {
 export const makeSessionKey = (chatId, threadRootId = '') => { const c = String(chatId || '').trim(), t = String(threadRootId || '').trim(); return c && t ? `${c}#${t}` : c; };
 export const parseSessionKey = (key) => { const r = String(key || '').trim(), i = r.indexOf('#'); return i < 0 ? { chatId: r, threadRootId: '' } : { chatId: r.slice(0, i), threadRootId: r.slice(i + 1) }; };
 
+export function resolveChatStateSnapshot(state, chatId, config) {
+  const existing = state?.chats?.[chatId];
+  if (!existing) {
+    const { chatId: pCid, threadRootId } = parseSessionKey(chatId), parent = threadRootId && pCid ? state?.chats?.[pCid] : null, baseMode = parent?.mode && parent.mode !== 'full' ? parent.mode : (config.agy.defaultMode || 'auto');
+    return { conversationId: '', cwd: parent?.cwd || config.agy.defaultCwd || os.homedir(), mode: baseMode, model: parent?.model !== undefined ? parent.model : (config.agy.defaultModel || ''), effort: parent?.effort !== undefined ? parent.effort : (config.agy.defaultEffort || ''), recentConversations: [], addDirs: Array.isArray(parent?.addDirs) ? [...parent.addDirs] : [], pendingHandoff: null, pendingCommand: null, originDesktopSession: null, lastTurnArtifacts: null, topicClosed: false, fullExpiresAt: 0, fullRevertMode: baseMode, lastActiveAt: Date.now() };
+  }
+  return {
+    fullExpiresAt: 0, effort: '', addDirs: [], pendingHandoff: null, pendingCommand: null, originDesktopSession: null, lastTurnArtifacts: null, topicClosed: false,
+    ...existing,
+    fullRevertMode: existing.fullRevertMode || config.agy.defaultMode || 'auto',
+    addDirs: Array.isArray(existing.addDirs) ? [...existing.addDirs] : [],
+  };
+}
+
 export function getOrCreateChatState(state, chatId, config) {
   if (!state.chats[chatId]) {
     const { chatId: pCid, threadRootId } = parseSessionKey(chatId), parent = threadRootId && pCid ? state.chats[pCid] : null, baseMode = parent?.mode && parent.mode !== 'full' ? parent.mode : (config.agy.defaultMode || 'auto');

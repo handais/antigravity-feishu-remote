@@ -1,7 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
 function parseArgs(argv) {
   const positionals = [], flags = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -24,7 +20,9 @@ if (process.env.FEISHU_REMOTE_BRIDGE_CHILD === '1' && !flags.force && ['stop', '
   process.exit(1);
 }
 
-const [{ clearUserAuth, detectAgyBin, detectLocalProxy, getConfigDir, getConfigPath, getPluginRoot, loadConfig, loadState, maskProxyUrl, maskSecret, resolveOwnerOpenId, stripProcessProxyEnv, updateConfig, VALID_NOTIFY_MODES }, { expandHomePath }] = await Promise.all([import('./lib/config.mjs'), import('./lib/io-utils.mjs')]);
+const [{ default: fs }, { default: os }, { default: path }, { clearUserAuth, detectAgyBin, detectLocalProxy, getConfigDir, getConfigPath, getPluginRoot, loadConfig, loadState, maskProxyUrl, maskSecret, resolveOwnerOpenId, stripProcessProxyEnv, updateConfig, VALID_NOTIFY_MODES }, { expandHomePath }] = await Promise.all([
+  import('node:fs'), import('node:os'), import('node:path'), import('./lib/config.mjs'), import('./lib/io-utils.mjs'),
+]);
 const parseBool = (v, fb) => (v === undefined ? fb : (v === true || v === 'true' || v === '1') ? true : (v === false || v === 'false' || v === '0') ? false : fb);
 const outJson = (obj) => console.log(JSON.stringify(obj, null, 2));
 const maskedView = (c) => ({ feishu: { appId: c.feishu.appId, appSecret: maskSecret(c.feishu.appSecret), domain: c.feishu.domain, proxy: maskProxyUrl(c.feishu.proxy || '') }, security: c.security, agy: { ...c.agy, proxy: maskProxyUrl(c.agy?.proxy || '') }, notifications: c.notifications });

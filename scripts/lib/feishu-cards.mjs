@@ -47,7 +47,15 @@ export function refreshDisabledPluginsInBackground(config = null) {
   } catch { disabledPluginsState.inFlight = false; }
 }
 
-const updateFenceState = (line, active) => { const m = line.match(/^\s*(`{3,}|~{3,})(.*)$/); return !m ? active : !active ? { char: m[1][0], len: m[1].length, header: line.trimEnd() } : (active.char === m[1][0] && m[1].length >= active.len && !m[2].trim() ? null : active); };
+const updateFenceState = (line, active) => {
+  let i = 0; const len = line.length;
+  while (i < len && (line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9)) i += 1;
+  if (i >= len) return active;
+  const ch = line.charCodeAt(i);
+  if (ch !== 96 && ch !== 126) return active;
+  const m = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+  return !m ? active : !active ? { char: m[1][0], len: m[1].length, header: line.trimEnd() } : (active.char === m[1][0] && m[1].length >= active.len && !m[2].trim() ? null : active);
+};
 function takePrefixWithinBudget(str, maxChars, maxBytes) {
   let end = Math.min(str.length, Math.max(1, maxChars));
   while (end > 1) { const cb = Buffer.byteLength(str.slice(0, end), 'utf8'); if (cb <= maxBytes) break; end = Math.max(1, Math.min(end - 1, Math.floor(end * (maxBytes / cb) * 0.95))); }
@@ -73,8 +81,8 @@ export function splitMarkdownChunks(text, maxLen = 7000, { maxUtf8Bytes = 22_000
   return chunks.length ? chunks : [''];
 }
 
-const isDirEntry = (parent, e) => e.isDirectory() || (e.isSymbolicLink() && (() => { try { return fs.statSync(path.join(parent, e.name)).isDirectory(); } catch { return false; } })());
-const isExistingDir = (p) => { try { return Boolean(p && fs.statSync(p).isDirectory()); } catch { return false; } };
+const isDirEntry = (parent, e) => e.isDirectory() || (e.isSymbolicLink() && (() => { try { const st = fs.statSync(path.join(parent, e.name), { throwIfNoEntry: false }); return Boolean(st && st.isDirectory()); } catch { return false; } })());
+const isExistingDir = (p) => { try { const st = p ? fs.statSync(p, { throwIfNoEntry: false }) : null; return Boolean(st && st.isDirectory()); } catch { return false; } };
 
 export function canonicalizeDirPath(dirPath) {
   if (!dirPath) return '';
@@ -86,7 +94,7 @@ export function canonicalizeDirPath(dirPath) {
 }
 
 function listChildDirsSafe(parentDir, { includeHidden = false, skipNames = null } = {}) {
-  let st; try { st = fs.statSync(parentDir, { bigint: true }); if (!st.isDirectory()) return []; } catch { return []; }
+  let st = null; try { st = fs.statSync(parentDir, { bigint: true, throwIfNoEntry: false }); if (!st || !st.isDirectory()) return []; } catch { return []; }
   const key = `${parentDir}:${includeHidden ? 1 : 0}:${skipNames ? 's' : ''}`, cached = childDirCache.get(key);
   if (cached && cached.mtimeNs === st.mtimeNs && Date.now() - cached.ts < DIR_TTL) return cached.dirs;
   try {
@@ -325,26 +333,33 @@ export function buildPluginUpdateCard({ updateInfo = null, isRunning = false, up
 
 export function searchDirsFuzzy(query, { config, currentCwd = '', limit = 8 } = {}) {
   const q = String(query || '').trim().toLowerCase(); if (!q) return [];
-  const home = os.homedir(), favs = Array.isArray(config?.agy?.favoriteDirs) ? config.agy.favoriteDirs : [], favSet = new Set(favs.map((d) => path.resolve(d)));
+  const home = os.homedir(), favs = Array.isArray(config?.agy?.favoriteDirs) ? config.agy.favoriteDirs : [];
   const cacheKey = `${home}|${currentCwd}|${config?.agy?.defaultCwd || ''}|${favs.join(',')}`, hit = searchCandidateCache.get(cacheKey);
   let indexed = hit && Date.now() - hit.ts < SEARCH_TTL ? hit.indexed : null;
   if (!indexed) {
-    const rawSet = new Set(), push = (p) => { if (p && isExistingDir(path.resolve(p))) rawSet.add(path.resolve(p)); };
+    const favSet = new Set(favs.map((d) => path.resolve(d)));
+    const rawSet = new Set(), push = (p) => { if (p) { const r = path.resolve(p); if (isExistingDir(r)) rawSet.add(r); } };
     for (const f of favs) push(f); if (config?.agy?.defaultCwd) push(config.agy.defaultCwd);
-    if (currentCwd) { push(currentCwd); for (const s of listChildDirsSafe(currentCwd, { skipNames: SKIP_SEARCH_DIRS })) rawSet.add(path.join(path.resolve(currentCwd), s)); }
+    if (currentCwd) { push(currentCwd); const rCwd = path.resolve(currentCwd); for (const s of listChildDirsSafe(currentCwd, { skipNames: SKIP_SEARCH_DIRS })) rawSet.add(path.join(rCwd, s)); }
     for (const s of listChildDirsSafe(home, { skipNames: SKIP_SEARCH_DIRS })) rawSet.add(path.join(home, s));
     for (const r of ['Desktop', 'Projects', 'projects', 'Documents', 'Downloads', 'code', 'workspace', 'dev', path.join('Library', 'CloudStorage')]) {
       const root = path.join(home, r); if (!isExistingDir(root)) continue; rawSet.add(root);
       for (const ch of listChildDirsSafe(root, { skipNames: SKIP_SEARCH_DIRS })) { const cp = path.join(root, ch); rawSet.add(cp); for (const g of listChildDirsSafe(cp, { skipNames: SKIP_SEARCH_DIRS })) rawSet.add(path.join(cp, g)); }
     }
-    indexed = [...rawSet].map((dir) => ({ dir, baseLow: path.basename(dir).toLowerCase(), dirLow: dir.toLowerCase(), real: canonicalizeDirPath(dir), fav: favSet.has(dir) }));
+    indexed = [...rawSet].map((dir) => ({ dir, baseLow: path.basename(dir).toLowerCase(), dirLow: dir.toLowerCase(), real: null, fav: favSet.has(dir) }));
     if (searchCandidateCache.size > 16) searchCandidateCache.clear(); searchCandidateCache.set(cacheKey, { ts: Date.now(), indexed });
   }
   const scored = [];
-  for (const it of indexed) { const s = it.baseLow === q ? 100 : it.baseLow.startsWith(q) ? 80 : it.baseLow.includes(q) ? 60 : it.dirLow.includes(q) ? 30 : 0; if (s > 0) scored.push({ dir: it.dir, real: it.real, score: s + (it.fav ? 10 : 0) }); }
-  scored.sort((a, b) => b.score - a.score || a.dir.length - b.dir.length);
+  for (let i = 0; i < indexed.length; i += 1) {
+    const it = indexed[i], s = it.baseLow === q ? 100 : it.baseLow.startsWith(q) ? 80 : it.baseLow.includes(q) ? 60 : it.dirLow.includes(q) ? 30 : 0;
+    if (s > 0) scored.push({ it, score: s + (it.fav ? 10 : 0) });
+  }
+  scored.sort((a, b) => b.score - a.score || a.it.dir.length - b.it.dir.length);
   const seen = new Set(), out = [];
-  for (const s of scored) if (!seen.has(s.real)) { seen.add(s.real); out.push(s.dir); if (out.length >= limit) break; }
+  for (const s of scored) {
+    const real = s.it.real ?? (s.it.real = canonicalizeDirPath(s.it.dir));
+    if (!seen.has(real)) { seen.add(real); out.push(s.it.dir); if (out.length >= limit) break; }
+  }
   return out;
 }
 
