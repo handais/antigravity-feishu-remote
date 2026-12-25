@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { extractLatestAssistantReply, extractTranscriptTurns } from '../scripts/lib/desktop-sessions.mjs';
 import {
   createBridgeContext,
   createFakeAgyBin,
@@ -49,6 +50,21 @@ describe('feishu-remote review optimizations regressions', () => {
     for (const r of runners) r?.sessionPool?.disposeAll?.({ immediate: true, force: true });
     await new Promise((r) => setTimeout(r, 100));
     env.cleanup();
+  });
+
+  it('reassembles multi-chunk replies across UTF-8 boundaries and skips incomplete tail records', () => {
+    const dir = path.join(env.root, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'transcript.jsonl');
+    const reply = '甲'.repeat(50000) + '乙' + 'x'.repeat(8189);
+    const row = JSON.stringify({ type: 'PLANNER_RESPONSE', content: reply });
+    fs.writeFileSync(file, row);
+    assert.equal(extractLatestAssistantReply(file, { maxChars: reply.length }).text, reply);
+    fs.appendFileSync(file, '\r\n\n' + JSON.stringify({ type: 'GENERIC', content: 'a'.repeat(200000) }) + '\n{"type":"PLANNER_RESPONSE"');
+    assert.equal(extractLatestAssistantReply(file, { maxChars: reply.length }).text, reply);
+    assert.deepEqual(extractTranscriptTurns(env.root, { maxCharsPerTurn: reply.length }).map(t => t.text), [reply]);
+    fs.appendFileSync(file, 'x'.repeat(1536 * 1024));
+    assert.equal(extractLatestAssistantReply(file), null);
   });
 
   it('defers releasePersistentSession while busy and prevents stale turn from overwriting /new conversationId', async () => {
