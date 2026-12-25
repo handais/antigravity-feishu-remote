@@ -1,9 +1,8 @@
-import fs from 'node:fs';
-import path from 'node:path';
-
 if (process.env.FEISHU_REMOTE_BRIDGE_CHILD !== '1') process.exit(0);
 
-const [{ readStdinWithStatus }, { buildAskQuestionCard, createAskRequest, formatAskHookReason, normalizeAskQuestions, updateAskRequestMeta, waitForAskDecision }] = await Promise.all([
+const [{ default: fs }, { default: path }, { readStdinWithStatus }, { buildAskQuestionCard, createAskRequest, formatAskHookReason, normalizeAskQuestions, updateAskRequestMeta, waitForAskDecision }] = await Promise.all([
+  import('node:fs'),
+  import('node:path'),
   import('./lib/io-utils.mjs'),
   import('./lib/ask-question-bridge.mjs'),
 ]);

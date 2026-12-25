@@ -1,8 +1,10 @@
-import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-
 if (process.env.FEISHU_REMOTE_BRIDGE_CHILD === '1') { process.stdout.write('{}\n'); process.exit(0); }
+
+const [{ execFileSync }, { default: fs }, { default: path }] = await Promise.all([
+  import('node:child_process'),
+  import('node:fs'),
+  import('node:path'),
+]);
 
 const SKIP_REASONS = new Set(['TERMINAL_STEP_TYPE', 'USER_CANCELED', 'TERMINAL_CUSTOM_HOOK']), DEDUP_WIN = 15_000, DEDUP_KEEP = 5 * 60_000, ASK_BADGES = ['1️⃣', '2️⃣', '3️⃣', '4️⃣'];
 

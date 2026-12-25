@@ -1,4 +1,10 @@
-export const sanitizeForFeishuMarkdown = (text) => (!text ? '' : String(text).replace(/\0/g, '').replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/g, '`$1`'));
+export const sanitizeForFeishuMarkdown = (text) => {
+  if (!text) return '';
+  let s = String(text);
+  if (s.includes('\0')) s = s.replace(/\0/g, '');
+  if (s.includes('file://')) s = s.replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/g, '`$1`');
+  return s;
+};
 
 export function chunkButtons(buttons, perRow = 3) {
   const step = Math.max(1, Math.min(5, Number(perRow) || 3)), rows = [];

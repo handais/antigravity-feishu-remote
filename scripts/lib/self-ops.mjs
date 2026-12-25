@@ -14,9 +14,11 @@ export const getBackupsDir = () => path.join(getConfigDir(), 'backups');
 export const getPendingRestartPath = () => path.join(getConfigDir(), 'pending-restart.json');
 
 function collectFilesRecursive(baseDir, relPrefix = '') {
-  if (!fs.existsSync(baseDir)) return [];
+  let entries;
+  try { entries = fs.readdirSync(baseDir, { withFileTypes: true }); } catch { return []; }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const files = [];
-  for (const e of fs.readdirSync(baseDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const e of entries) {
     if (e.name === '.DS_Store' || e.name === 'node_modules' || e.name.startsWith('.tmp')) continue;
     const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
     if (e.isDirectory()) files.push(...collectFilesRecursive(path.join(baseDir, e.name), rel));
@@ -26,16 +28,21 @@ function collectFilesRecursive(baseDir, relPrefix = '') {
 }
 
 const collectScriptFiles = (root = getPluginRoot()) => collectFilesRecursive(path.join(root, 'scripts'), 'scripts');
-const collectScriptMjsFiles = (root = getPluginRoot()) => collectScriptFiles(root).filter((r) => r.endsWith('.mjs'));
-function collectTrackedPluginFiles(root = getPluginRoot()) {
-  const files = collectScriptFiles(root);
-  for (const ex of EXTRA_TRACKED) try { if (fs.statSync(path.join(root, ex)).isFile()) files.push(ex); } catch {}
+function collectTrackedPluginFiles(root = getPluginRoot(), knownScriptFiles = null) {
+  const files = knownScriptFiles ? [...knownScriptFiles] : collectScriptFiles(root);
+  for (const ex of EXTRA_TRACKED) {
+    try { const st = fs.statSync(path.join(root, ex), { throwIfNoEntry: false }); if (st && st.isFile()) files.push(ex); } catch {}
+  }
   return [...new Set(files)].sort();
 }
 
-export function computePluginCodeHash(pluginRoot = getPluginRoot()) {
-  const files = collectTrackedPluginFiles(pluginRoot);
-  const sig = files.map((r) => { const st = fs.statSync(path.join(pluginRoot, r), { bigint: true }); return `${r}:${st.ino}:${st.mtimeNs}:${st.size}`; }).join('|');
+export function computePluginCodeHash(pluginRoot = getPluginRoot(), knownFiles = null) {
+  const files = knownFiles || collectTrackedPluginFiles(pluginRoot);
+  let sig = '';
+  for (let i = 0; i < files.length; i += 1) {
+    const r = files[i], st = fs.statSync(path.join(pluginRoot, r), { bigint: true });
+    sig += `${i ? '|' : ''}${r}:${st.ino}:${st.mtimeNs}:${st.size}`;
+  }
   const prev = hashCache.get(pluginRoot);
   if (prev && prev.sig === sig) return prev.hash;
   const h = crypto.createHash('sha256');
@@ -78,8 +85,16 @@ function formatPreflightErrors(err) {
 }
 
 function getPreflightKey(pluginRoot, hash) {
-  let nm = ''; try { const st = fs.statSync(path.join(pluginRoot, 'node_modules'), { bigint: true }); nm = `${st.ino}:${st.mtimeNs}`; } catch {}
+  let nm = ''; try { const st = fs.statSync(path.join(pluginRoot, 'node_modules'), { bigint: true, throwIfNoEntry: false }); if (st) nm = `${st.ino}:${st.mtimeNs}`; } catch {}
   return `${pluginRoot}|${hash}|${nm}`;
+}
+
+function preparePreflightInputs(pluginRoot) {
+  const scriptFiles = collectScriptFiles(pluginRoot);
+  const mjs = scriptFiles.filter((r) => r.endsWith('.mjs'));
+  const tracked = collectTrackedPluginFiles(pluginRoot, scriptFiles);
+  const hash = computePluginCodeHash(pluginRoot, tracked);
+  return { mjs, hash, key: getPreflightKey(pluginRoot, hash) };
 }
 
 function finalizePreflight(cKey, mjsFiles, errors, startedAt, hash) {
@@ -89,7 +104,7 @@ function finalizePreflight(cKey, mjsFiles, errors, startedAt, hash) {
 }
 
 export function runPreflightCheck(pluginRoot = getPluginRoot()) {
-  const t0 = Date.now(), mjs = collectScriptMjsFiles(pluginRoot), hash = computePluginCodeHash(pluginRoot), key = getPreflightKey(pluginRoot, hash);
+  const t0 = Date.now(), { mjs, hash, key } = preparePreflightInputs(pluginRoot);
   const hit = preflightCache.get(key); if (hit) return { ...hit, checkedFiles: mjs, durationMs: Date.now() - t0 };
   const errors = [];
   try { execFileSync(process.execPath, PREFLIGHT_ARGS, { cwd: pluginRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, windowsHide: true, env: { ...process.env, FEISHU_PREFLIGHT_ROOT: pluginRoot } }); }
@@ -98,7 +113,7 @@ export function runPreflightCheck(pluginRoot = getPluginRoot()) {
 }
 
 export async function runPreflightCheckAsync(pluginRoot = getPluginRoot()) {
-  const t0 = Date.now(), mjs = collectScriptMjsFiles(pluginRoot), hash = computePluginCodeHash(pluginRoot), key = getPreflightKey(pluginRoot, hash);
+  const t0 = Date.now(), { mjs, hash, key } = preparePreflightInputs(pluginRoot);
   const hit = preflightCache.get(key); if (hit) return { ...hit, checkedFiles: mjs, durationMs: Date.now() - t0 };
   const errors = [];
   try { await execFileAsync(process.execPath, PREFLIGHT_ARGS, { cwd: pluginRoot, encoding: 'utf8', timeout: 15000, windowsHide: true, env: { ...process.env, FEISHU_PREFLIGHT_ROOT: pluginRoot } }); }

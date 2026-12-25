@@ -1,15 +1,17 @@
-import fs from 'node:fs';
-import path from 'node:path';
-
 if (process.env.FEISHU_REMOTE_BRIDGE_CHILD !== '1') process.exit(0);
-
-const [{ readStdinWithStatus }, { buildApprovalCard, classifyCommandRisk, classifyWritePathRisk, createApprovalRequest, extractApplyPatchPaths, updateApprovalRequestMeta, waitForApprovalDecision }] = await Promise.all([
-  import('./lib/io-utils.mjs'),
-  import('./lib/command-guard.mjs'),
-]);
 
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'create_file', 'apply_patch']);
 const writeDecision = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+
+function readStdinWithStatus(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) return resolve({ data: '', timedOut: false });
+    let data = '', settled = false;
+    const finish = (timedOut) => { if (!settled) { settled = true; clearTimeout(timer); resolve({ data, timedOut }); } };
+    const timer = setTimeout(() => finish(true), timeoutMs); timer.unref();
+    process.stdin.setEncoding('utf8'); process.stdin.on('data', (c) => { data += c; }); process.stdin.on('end', () => finish(false)); process.stdin.on('error', () => finish(false)); process.stdin.resume();
+  });
+}
 
 function findLatestChatByConvId(chats, convId) {
   let best = null, bestAt = -1;
@@ -41,23 +43,33 @@ async function run() {
   const targetWritePath = String(args.Path ?? args.TargetFile ?? args.file_path ?? args.path ?? args.target_file ?? args.FilePath ?? '').trim();
   const cwd = String(payload?.cwd || process.cwd());
 
-  let commandLine = '', risk = { risky: false };
+  let commandLine = '', risk = { risky: false }, guardMod = null;
   if (rawCmd) {
+    const { classifyCommandRisk } = await import('./lib/command-risk.mjs');
     commandLine = rawCmd;
     risk = classifyCommandRisk(rawCmd);
   } else if (toolName === 'apply_patch' || args.patch || args.Patch) {
+    const { extractApplyPatchPaths } = await import('./lib/command-risk.mjs');
     const patchPaths = extractApplyPatchPaths(args.patch ?? args.Patch ?? args.input ?? '');
-    for (const p of patchPaths) {
-      const r = classifyWritePathRisk(p, { baseCwd: cwd });
-      if (r.risky) { commandLine = `[apply_patch] ${p}`; risk = r; break; }
+    if (patchPaths.length) {
+      guardMod = await import('./lib/command-guard.mjs');
+      for (const p of patchPaths) {
+        const r = guardMod.classifyWritePathRisk(p, { baseCwd: cwd });
+        if (r.risky) { commandLine = `[apply_patch] ${p}`; risk = r; break; }
+      }
     }
   } else if (targetWritePath && (WRITE_TOOLS.has(toolName) || !toolName)) {
+    guardMod = await import('./lib/command-guard.mjs');
     commandLine = `[${toolName || 'write_file'}] ${targetWritePath}`;
-    risk = classifyWritePathRisk(targetWritePath, { baseCwd: cwd });
+    risk = guardMod.classifyWritePathRisk(targetWritePath, { baseCwd: cwd });
   }
   if (!commandLine || !risk.risky) return;
 
-  const { loadConfigReadonly, loadStateReadonly, resolveOwnerOpenId, resolveRiskyApprovalEnabled, stripProcessProxyEnv } = await import('./lib/config.mjs');
+  const [{ loadConfigReadonly, loadStateReadonly, resolveOwnerOpenId, resolveRiskyApprovalEnabled, stripProcessProxyEnv }, guard] = await Promise.all([
+    import('./lib/config.mjs'),
+    guardMod ? Promise.resolve(guardMod) : import('./lib/command-guard.mjs'),
+  ]);
+  const { buildApprovalCard, createApprovalRequest, updateApprovalRequestMeta, waitForApprovalDecision } = guard;
   const config = loadConfigReadonly(), state = loadStateReadonly();
   const convId = String(payload?.conversation_id || payload?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   const matched = !process.env.FEISHU_REMOTE_CHAT_ID && convId ? findLatestChatByConvId(state.chats, convId) : null;
@@ -83,6 +95,7 @@ async function run() {
   let feishuCtx = null;
 
   if (captureFile) {
+    const [{ default: fs }, { default: path }] = await Promise.all([import('node:fs'), import('node:path')]);
     fs.mkdirSync(path.dirname(captureFile), { recursive: true });
     fs.writeFileSync(captureFile, `${JSON.stringify({ request, card: buildApprovalCard({ request, status: 'pending' }) }, null, 2)}\n`, 'utf8');
   }

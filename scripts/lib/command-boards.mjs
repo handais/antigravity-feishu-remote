@@ -67,9 +67,10 @@ export const queryChildConversationsFromDb = (cid, { maxDepth = 3 } = {}) => que
 export const hasRunningChildSubagents = (cid) => queryChildConversationsInternal(cid, 3).some((c) => !c.killed && (c.notFullyIdle || /running|active|progress/i.test(c.status)));
 
 const compactPath = (raw) => { const p = String(raw || '').trim().replace(/^"|"$/g, '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean); return p.length >= 2 ? `${p.at(-2)}/${p.at(-1)}` : p[0] || String(raw || '').trim(); };
-const createEmptyAcc = () => ({ steps: [], swarmTitle: '', workerMap: new Map(), schedules: [], recentTools: [], pendingToolBatch: [], latestPlanPrompt: '', latestPlanContent: '', inPlanContext: false, hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0, lastModel: '' });
+const createEmptyAcc = () => ({ steps: [], swarmTitle: '', workerMap: new Map(), schedules: [], recentTools: [], pendingToolBatch: [], latestPlanPrompt: '', latestPlanContent: '', planSummary: '', inPlanContext: false, hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0, lastModel: '' });
 
 function applyTranscriptLines(acc, lines) {
+  let planChanged = false;
   for (const line of lines) {
     if (!line) continue; let e; try { e = JSON.parse(line); } catch { continue; } if (!e || typeof e !== 'object') continue;
     const tu = String(e.type || '').toUpperCase(), hasTools = Array.isArray(e.tool_calls) && e.tool_calls.length > 0;
@@ -82,9 +83,9 @@ function applyTranscriptLines(acc, lines) {
     if (e.type === 'USER_INPUT' || e.source === 'USER_EXPLICIT') {
       const s = String(e.content || '').trim(), u = (s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i)?.[1] || s).trim();
       if (/^\/(?:teamwork|swarm|schedule|goal)\b/i.test(u)) acc.hasAsyncActivity = true;
-      if (/^\/(?:plan|grill-me)\b/i.test(u)) { acc.inPlanContext = true; acc.latestPlanPrompt = u; } else acc.inPlanContext = false;
+      if (/^\/(?:plan|grill-me)\b/i.test(u)) { acc.inPlanContext = true; acc.latestPlanPrompt = u; planChanged = true; } else acc.inPlanContext = false;
     }
-    if ((e.type === 'PLANNER_RESPONSE' || e.source === 'MODEL') && typeof e.content === 'string' && e.content.trim() && acc.inPlanContext) acc.latestPlanContent = e.content.trim();
+    if ((e.type === 'PLANNER_RESPONSE' || e.source === 'MODEL') && typeof e.content === 'string' && e.content.trim() && acc.inPlanContext) { acc.latestPlanContent = e.content.trim(); planChanged = true; }
     if (tu === 'GENERIC' && acc.pendingToolBatch.length) {
       const m = acc.pendingToolBatch.shift(), st = String(e.status || '').trim().toUpperCase();
       if (st === 'RUNNING' || m.daemon) { m.daemon = true; m.done = false; } else { m.done = true; m.failed = st === 'ERROR' || st === 'FAILED'; }
@@ -132,16 +133,17 @@ function applyTranscriptLines(acc, lines) {
           else if (!kStep) { for (let i = acc.schedules.length - 1; i >= 0; i -= 1) if (!acc.schedules[i].cancelled) { acc.schedules[i].cancelled = true; break; } }
         }
       }
-      else if (name === 'exit_plan_mode' && args.plan) acc.latestPlanContent = String(argVal(args, 'plan')).trim();
+      else if (name === 'exit_plan_mode' && args.plan) { acc.latestPlanContent = String(argVal(args, 'plan')).trim(); planChanged = true; }
     }
   }
+  if (planChanged) acc.planSummary = acc.latestPlanContent ? truncateText(acc.latestPlanContent, 320) : acc.latestPlanPrompt ? `最近规划请求：${truncateText(acc.latestPlanPrompt, 160)}` : '';
 }
 
 const finalizeTelemetry = (acc, mtimeMs, now) => ({
-  steps: acc.steps, swarmTitle: acc.swarmTitle, transcriptWorkers: [...acc.workerMap.values()],
-  schedules: acc.schedules.slice(-8).map(({ createdAtMs, ...s }) => ({ ...s, elapsed: !s.cronExpression && s.durationSeconds > 0 && createdAtMs > 0 ? now - createdAtMs >= s.durationSeconds * 1000 : false })),
-  planSummary: acc.latestPlanContent ? truncateText(acc.latestPlanContent, 320) : acc.latestPlanPrompt ? `最近规划请求：${truncateText(acc.latestPlanPrompt, 160)}` : '',
-  hasAsyncActivity: acc.hasAsyncActivity, lastEntryAtMs: acc.lastEntryAtMs || Math.round(mtimeMs || 0), lastToolName: acc.lastToolName, lastToolSummary: acc.lastToolSummary, lastStepIndex: acc.lastStepIndex, lastContextTokens: acc.lastContextTokens, lastModel: acc.lastModel || '', recentTools: acc.recentTools.slice(-6),
+  steps: acc.steps, swarmTitle: acc.swarmTitle, transcriptWorkers: acc.workerMap.size ? [...acc.workerMap.values()] : [],
+  schedules: acc.schedules.length ? acc.schedules.slice(-8).map(({ createdAtMs, ...s }) => ({ ...s, elapsed: !s.cronExpression && s.durationSeconds > 0 && createdAtMs > 0 ? now - createdAtMs >= s.durationSeconds * 1000 : false })) : [],
+  planSummary: acc.planSummary,
+  hasAsyncActivity: acc.hasAsyncActivity, lastEntryAtMs: acc.lastEntryAtMs || Math.round(mtimeMs || 0), lastToolName: acc.lastToolName, lastToolSummary: acc.lastToolSummary, lastStepIndex: acc.lastStepIndex, lastContextTokens: acc.lastContextTokens, lastModel: acc.lastModel || '', recentTools: acc.recentTools.length > 6 ? acc.recentTools.slice(-6) : [...acc.recentTools],
 });
 
 function consumeBuf(acc, buf, baseOffset) {
@@ -158,7 +160,8 @@ export function readTranscriptCommandTelemetry(conversationId, { maxTailBytes = 
   const empty = { steps: [], swarmTitle: '', transcriptWorkers: [], schedules: [], planSummary: '', hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0, lastModel: '', recentTools: [] };
   const brainDir = getBrainDir(conversationId); if (!brainDir) return empty;
   const tp = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
-  let stat; try { stat = fs.statSync(tp, { bigint: true }); } catch { return empty; }
+  let stat = null; try { stat = fs.statSync(tp, { bigint: true, throwIfNoEntry: false }); } catch { return empty; }
+  if (!stat) return empty;
   const mtimeMs = Number(stat.mtimeMs), size = Number(stat.size), cap = Math.max(UNIFIED_TELEMETRY_CAP, Number(maxTailBytes) || UNIFIED_TELEMETRY_CAP);
   const cached = telemetryCache.get(tp), canReuse = Boolean(cached && cached.ino === stat.ino && (cached.cap >= cap || size <= cached.cap));
   if (canReuse && cached.size === size && cached.mtimeNs === stat.mtimeNs) return finalizeTelemetry(cached.acc, mtimeMs, now);
