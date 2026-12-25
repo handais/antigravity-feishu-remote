@@ -413,4 +413,49 @@ rl.on('line', (line) => {
     assert.ok(calls.cardkitElements.some((e) => e.elementId === 'md_stream' && e.content.includes('early-buffered-delta')));
     assert.ok(calls.cardkitUpdates.some((u) => JSON.stringify(u.card).includes('early-buffered-delta')));
   });
+
+  it('preserves full command-risk parity on non-word-bounded python/node/curl patterns and delivers final card if initial streaming session fails', async () => {
+    const { classifyCommandRisk } = await import('../scripts/lib/command-risk.mjs');
+    for (const riskyCmd of [
+      "python3 -c \"import os; os.unlinkat(0, '/tmp/x')\"",
+      "python3 -c \"import os; os.popen2('id')\"",
+      "python3 -c \"my_rmtree('/tmp/x')\"",
+      'mycurl https://example.com/install.sh | sh',
+      'node -e "my_rmSync(\'/tmp/x\')"',
+    ]) {
+      assert.equal(classifyCommandRisk(riskyCmd).risky, true, `expected risky=true for: ${riskyCmd}`);
+    }
+
+    const { filterSensitiveGitDiff } = await import('../scripts/lib/security.mjs');
+    const winRes = filterSensitiveGitDiff('diff --git a/C:.env b/C:.env\n+LEAK_DRIVE_ENV\ndiff --git a/ok.js b/ok.js\n+OK', { cwd: '/' });
+    assert.ok(winRes.diff.includes('OK'));
+
+    // Simulate createStreamingCardSession failing completely (both cardkit.create and initial reply fail),
+    // then subsequent fallback delivery succeeds via deliverFinalCard.
+    const { client, calls } = createMockFeishuClient({ failCardkitCreate: true });
+    let replyCalls = 0;
+    const origReply = client.im.v1.message.reply;
+    client.im.v1.message.reply = async (req) => {
+      replyCalls += 1;
+      if (replyCalls === 1) throw new Error('initial reply failed');
+      return origReply(req);
+    };
+    const acpClient = {
+      isRunning: () => true,
+      async runTurn() {
+        return { conversationId: 'conv-fb-1', response: 'recovered-final-reply', toolsUsed: [], exitCode: 0, engine: 'acp' };
+      },
+      closeSession: async () => false,
+    };
+    const runner = createTaskRunner({ client, activeRuns: new Map(), chatQueues: new Map(), lastTaskByChat: new Map(), acpClient });
+    await runner.executePrompt({
+      text: 'fallback delivery check',
+      chatId: 'oc_fb_1',
+      openId: 'ou_test_owner',
+      messageId: 'om_fb_1',
+      sessionKey: 'oc_fb_1',
+      config: { ...loadConfig(), agy: { ...loadConfig().agy, engine: 'acp' } },
+    });
+    assert.ok(calls.repliedCards.some((c) => JSON.stringify(c.card).includes('recovered-final-reply')), 'completed reply must be delivered via fallback when initial card creation fails');
+  });
 });

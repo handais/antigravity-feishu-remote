@@ -43,14 +43,14 @@ const RISKY_COMMAND_RULES = [
   {
     rule: 'pipe-to-shell', level: 'high',
     summary: '远程脚本直接交由 Shell / 解释器执行 (curl/wget/irm | sh/python/node/iex)',
-    hint: /\b(?:curl|wget|irm|invoke-restmethod|iwr|invoke-webrequest)\b/i,
+    hint: /(?:curl|wget)\b|\b(?:irm|invoke-restmethod|iwr|invoke-webrequest)\b/i,
     source: `(?:(?:\\\\?(?:curl|wget))\\b[^\\n|]*\\|\\s*${WRAPPERS}(?:\\/(?:usr\\/(?:local\\/)?)?bin\\/)?\\\\?(?:(?:ba|z|da)?sh|python\\d*|node|perl|ruby)\\b|(?:(?:ba|z)?sh)\\s+<\\(\\s*(?:curl|wget)\\b|\\b(?:irm|invoke-restmethod|iwr|invoke-webrequest)\\b[^\\n|]*\\|\\s*(?:iex|invoke-expression)\\b)`,
     pattern: null,
   },
   {
     rule: 'shell-wrapper-or-eval', level: 'critical',
     summary: '通过子 Shell / eval / xargs / 解释器内联执行高危操作',
-    hint: /\b(?:rm|sudo|mkfs|dd|rmtree|unlink|remove|system|popen|rmSync|unlinkSync|execSync|spawnSync|exec)\b|--force/i,
+    hint: /\b(?:rm|sudo|mkfs|dd|remove|system|exec)\b|rmtree|unlink|popen|rmSync|unlinkSync|execSync|spawnSync|--force/i,
     source: `(?:(?:(?:ba|z|da)?sh)\\s+-[a-zA-Z]*c\\s+[\\s\\S]*(?:\\brm\\s+-[^\\s]*r|\\bsudo\\b|\\bmkfs\\b|\\bdd\\s+if=|\\bgit\\s+push\\b[^\\n]*--force)|\\b(?:eval|xargs)\\b[\\s\\S]*(?:\\brm\\s+-[^\\s]*r|\\bsudo\\b|\\bmkfs\\b|\\bdd\\s+if=)|\\bfind\\b[^\\n]*-exec\\b[^\\n]*\\brm\\s+-[^\\s]*r|\\bpython\\d*${OPT_FLAGS}\\s+-[a-zA-Z]*c\\b[\\s\\S]*(?:rmtree|unlink|os\\.remove|os\\.system|popen)|\\bnode${OPT_FLAGS}\\s+(?:-e|--eval)\\b[\\s\\S]*(?:rmSync|unlinkSync|execSync|spawnSync|\\bfs\\.(?:promises\\.)?rm\\b|\\bexec\\s*\\())`,
     pattern: null,
   },

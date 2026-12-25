@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { loadStateReadonly, updateState } from './config.mjs';
-import { buildCard, buildQueuedCard, chunkButtons, patchCard, replyCard } from './feishu-api.mjs';
+import { buildCard, buildQueuedCard, chunkButtons, deliverFinalCard, patchCard, replyCard } from './feishu-api.mjs';
 import { isSafeCliConversationId, runAgyTurn } from './agy-runner.mjs';
 import { createAgyAcpClient, isAcpUnsupportedError } from './agy-acp-client.mjs';
 import { buildAcpPermissionCard } from './command-guard.mjs';
@@ -592,7 +592,10 @@ export function createTaskRunner({ client, activeRuns, chatQueues, lastTaskByCha
       tracker.clearHeartbeat();
       try {
         const finalSess = await ensureStreamSession();
-        if (finalSess) recordSentThreads(await finalSess.finish({ title, template, markdown: body, footer, buttonRows: chunkButtons(buttons, 3), chatId, openId, replyTargetMessageId: replyTarget, replyInThread }), { runKey, threadRootId, chatId });
+        const sentIds = finalSess
+          ? await finalSess.finish({ title, template, markdown: body, footer, buttonRows: chunkButtons(buttons, 3), chatId, openId, replyTargetMessageId: replyTarget, replyInThread })
+          : await deliverFinalCard(client, { chatId, receiveId: openId, receiveIdType: 'open_id', replyTargetMessageId: replyTarget, replyInThread, title, template, markdown: body, footer, buttonRows: chunkButtons(buttons, 3) });
+        recordSentThreads(sentIds, { runKey, threadRootId, chatId });
       }
       catch (fe) { console.error('[feishu-remote] streamSession.finish error after turn completed:', fe); }
       if (usageTracker && !result.aborted) void usageTracker.refreshInBackground(config);

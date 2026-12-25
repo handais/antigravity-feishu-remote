@@ -107,8 +107,10 @@ export function isSensitiveFilePath(filePath, { realpathMemo = null, baseCwd = '
   return Boolean(realNorm && realNorm !== expNorm && isNormSensitive(realNorm, cfgNorm));
 }
 
+const stripTrailingSlash = (s) => (s.endsWith('/') ? s.slice(0, -1) : s);
+
 function isSimpleRelativeDiffPath(p) {
-  return Boolean(p) && p[0] !== '/' && p[0] !== '~' && !p.includes('\\') && !p.includes('..') && !p.includes('//') && !p.startsWith('./') && !p.includes('/./');
+  return Boolean(p) && p[0] !== '/' && p[0] !== '~' && !p.includes('\\') && !p.includes(':') && !p.includes('..') && !p.includes('//') && !p.startsWith('./') && !p.includes('/./');
 }
 
 function checkDiffPathSensitive(rawPath, ctx) {
@@ -125,13 +127,13 @@ function checkDiffPathSensitive(rawPath, ctx) {
     const dInfo = resolveDirInfo(dirAbs, ctx.realpathMemo, ctx.cfgNorm);
     const expNeedsFull = dirNeedsFullCheck(expDirNorm, ctx.cfgNorm);
     const realNeedsFull = dInfo.realNeedsFull ?? dirNeedsFullCheck(dInfo.real, ctx.cfgNorm);
-    dirState = { dirAbs, dirAbsPrefix: dirAbs === '/' ? '' : dirAbs, expDirNorm, expDirPrefix: expDirNorm === '/' ? '' : expDirNorm, dInfo, needsFull: expNeedsFull || realNeedsFull };
+    dirState = { dirAbs, dirAbsPrefix: stripTrailingSlash(dirAbs), expDirNorm, expDirPrefix: stripTrailingSlash(expDirNorm), dInfo, needsFull: expNeedsFull || realNeedsFull };
     ctx.relDirCache.set(relDir, dirState);
   }
   if (dirState.needsFull) {
     const expNorm = `${dirState.expDirPrefix}/${baseLow}`;
     if (isNormSensitive(expNorm, ctx.cfgNorm)) return true;
-    const realNorm = dirState.dInfo.real ? `${dirState.dInfo.real === '/' ? '' : dirState.dInfo.real}/${baseLow}` : '';
+    const realNorm = dirState.dInfo.real ? `${stripTrailingSlash(dirState.dInfo.real)}/${baseLow}` : '';
     if (realNorm && realNorm !== expNorm && isNormSensitive(realNorm, ctx.cfgNorm)) return true;
   }
   if (dirState.dInfo.exists) {
@@ -176,7 +178,7 @@ export function filterSensitiveGitDiff(diffText, { cwd = '' } = {}) {
   const raw = String(diffText || '');
   if (!raw.trim()) return { diff: '', skippedFiles: [] };
   const baseCwd = cwd || os.homedir(), cfgNorm = getCfgDirNorm(), resolvedBase = path.resolve(baseCwd), baseNorm = toPosixLower(resolvedBase);
-  const diffCtx = { baseCwd, cfgNorm, resolvedBase, basePrefix: resolvedBase === '/' ? '' : resolvedBase, baseNorm, baseNormPrefix: baseNorm === '/' ? '' : baseNorm, isWin: process.platform === 'win32', realpathMemo: new Map(), relDirCache: new Map() };
+  const diffCtx = { baseCwd, cfgNorm, resolvedBase, basePrefix: stripTrailingSlash(resolvedBase), baseNorm, baseNormPrefix: stripTrailingSlash(baseNorm), isWin: process.platform === 'win32', realpathMemo: new Map(), relDirCache: new Map() };
   const keptRanges = [], skipped = new Set();
   for (let pos = 0, len = raw.length; pos < len;) {
     const nextIdx = raw.indexOf('\ndiff --git ', pos === 0 ? 1 : pos + 1), blockEnd = nextIdx >= 0 ? nextIdx : len;
