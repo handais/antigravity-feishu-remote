@@ -1,6 +1,6 @@
 if (process.env.FEISHU_REMOTE_BRIDGE_CHILD !== '1') process.exit(0);
 
-const [{ default: fs }, { default: path }, { readStdinWithStatus }, { buildAskQuestionCard, createAskRequest, formatAskHookReason, normalizeAskQuestions, updateAskRequestMeta, waitForAskDecision }] = await Promise.all([
+const [{ default: fs }, { default: path }, { parseSessionKey, readStdinWithStatus }, { buildAskQuestionCard, createAskRequest, formatAskHookReason, normalizeAskQuestions, updateAskRequestMeta, waitForAskDecision }] = await Promise.all([
   import('node:fs'),
   import('node:path'),
   import('./lib/io-utils.mjs'),
@@ -8,16 +8,6 @@ const [{ default: fs }, { default: path }, { readStdinWithStatus }, { buildAskQu
 ]);
 
 const writeDecision = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
-
-function findLatestChatByConvId(chats, convId) {
-  let best = null, bestAt = -1;
-  for (const [k, c] of Object.entries(chats || {})) {
-    if (!c || c.conversationId !== convId) continue;
-    const at = Number(c.lastActiveAt || 0);
-    if (!best || at > bestAt) { best = [k, c]; bestAt = at; }
-  }
-  return best;
-}
 
 async function run() {
   const { data: rawStdin, timedOut } = await readStdinWithStatus(2000);
@@ -28,7 +18,7 @@ async function run() {
   const questions = normalizeAskQuestions(payload?.toolCall?.args?.questions);
   if (!questions.length) return;
 
-  const { loadConfigReadonly, loadStateReadonly, resolveOwnerOpenId, stripProcessProxyEnv } = await import('./lib/config.mjs');
+  const { findLatestChatByConvId, loadConfigReadonly, loadStateReadonly, resolveOwnerOpenId, stripProcessProxyEnv } = await import('./lib/config.mjs');
   const config = loadConfigReadonly(), state = loadStateReadonly(), cwd = String(payload?.cwd || process.cwd());
   const openId = resolveOwnerOpenId(config, process.env.FEISHU_REMOTE_OPEN_ID || '');
   let chatId = process.env.FEISHU_REMOTE_CHAT_ID || '', sessionKey = process.env.FEISHU_REMOTE_SESSION_KEY || '', threadRootId = process.env.FEISHU_REMOTE_THREAD_ROOT_ID || '';
@@ -37,9 +27,7 @@ async function run() {
     const matched = convId ? findLatestChatByConvId(state.chats, convId) : null;
     if (matched) {
       sessionKey = matched[0];
-      const idx = sessionKey.indexOf('#');
-      chatId = idx >= 0 ? sessionKey.slice(0, idx) : sessionKey;
-      threadRootId = idx >= 0 ? sessionKey.slice(idx + 1) : '';
+      ({ chatId, threadRootId } = parseSessionKey(sessionKey));
     }
     if (!chatId) chatId = (openId ? state.lastP2pChatByOpenId?.[openId] : '') || '';
   }

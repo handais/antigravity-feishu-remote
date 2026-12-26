@@ -3,10 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readJsonSafe, withFileLock, writePrivateJsonAtomic } from './io-utils.mjs';
+import { ensureDir0700, parseSessionKey, readJsonSafe, setBounded, withFileLock, writePrivateJsonAtomic } from './io-utils.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const VALID_NOTIFY_MODES = ['on', 'away', 'off'];
+export const READONLY_STATE_SYM = Symbol.for('antigravity.feishuRemote.readonlyState');
+export const READONLY_CFG_SYM = Symbol.for('antigravity.feishuRemote.readonlyConfig');
 const PROXY_ENV_KEYS = ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'];
 
 export const DEFAULT_CONFIG = {
@@ -22,15 +24,16 @@ let pathCache = { envDir: null, home: '', dir: '', config: '', state: '', userAu
 
 function getPaths() {
   const envDir = process.env.FEISHU_REMOTE_CONFIG_DIR || '';
-  if (envDir) {
-    if (pathCache.envDir === envDir) return pathCache;
-    const dir = path.resolve(envDir);
-    return (pathCache = { envDir, home: '', dir, config: path.join(dir, 'config.json'), state: path.join(dir, 'state.json'), userAuth: path.join(dir, 'user-auth.json'), approvals: path.join(dir, 'approvals'), handoffs: path.join(dir, 'handoffs'), outLog: path.join(dir, 'daemon.log'), errLog: path.join(dir, 'daemon.err.log'), pidFile: path.join(dir, 'daemon.pid'), configLock: path.join(dir, '.config.lock'), stateLock: path.join(dir, '.state.lock') });
-  }
-  const home = os.homedir();
-  if (pathCache.envDir === '' && pathCache.home === home) return pathCache;
-  const dir = path.join(home, '.config', 'antigravity-feishu');
-  return (pathCache = { envDir: '', home, dir, config: path.join(dir, 'config.json'), state: path.join(dir, 'state.json'), userAuth: path.join(dir, 'user-auth.json'), approvals: path.join(dir, 'approvals'), handoffs: path.join(dir, 'handoffs'), outLog: path.join(dir, 'daemon.log'), errLog: path.join(dir, 'daemon.err.log'), pidFile: path.join(dir, 'daemon.pid'), configLock: path.join(dir, '.config.lock'), stateLock: path.join(dir, '.state.lock') });
+  const home = envDir ? '' : os.homedir();
+  if (pathCache.envDir === envDir && pathCache.home === home) return pathCache;
+  const dir = envDir ? path.resolve(envDir) : path.join(home, '.config', 'antigravity-feishu');
+  return (pathCache = {
+    envDir, home, dir,
+    config: path.join(dir, 'config.json'), state: path.join(dir, 'state.json'), userAuth: path.join(dir, 'user-auth.json'),
+    approvals: path.join(dir, 'approvals'), handoffs: path.join(dir, 'handoffs'),
+    outLog: path.join(dir, 'daemon.log'), errLog: path.join(dir, 'daemon.err.log'), pidFile: path.join(dir, 'daemon.pid'),
+    configLock: path.join(dir, '.config.lock'), stateLock: path.join(dir, '.state.lock'),
+  });
 }
 
 export const getPluginRoot = () => path.resolve(__dirname, '..', '..');
@@ -66,46 +69,90 @@ function mergeConfig(base, override) {
 }
 const normalizeState = (s) => ({ chats: isObj(s?.chats) ? s.chats : {}, lastP2pChatByOpenId: isObj(s?.lastP2pChatByOpenId) ? s.lastP2pChatByOpenId : {}, lastTopicChatId: String(s?.lastTopicChatId || '').trim(), panelActionUsage: isObj(s?.panelActionUsage) ? s.panelActionUsage : {} });
 const normalizeConfig = (p) => mergeConfig(DEFAULT_CONFIG, p);
+const tagReadonly = (obj, sym) => { if (sym && obj && typeof obj === 'object') Object.defineProperty(obj, sym, { value: true, enumerable: false, configurable: true }); return obj; };
+const cloneConfigFast = (c) => tagReadonly({
+  feishu: { ...c.feishu },
+  security: { ...c.security, allowedOpenIds: [...c.security.allowedOpenIds] },
+  agy: { ...c.agy, favoriteDirs: [...c.agy.favoriteDirs] },
+  notifications: { ...c.notifications },
+}, READONLY_CFG_SYM);
+function deepFreeze(obj) {
+  if (!obj || typeof obj !== 'object' || Object.isFrozen(obj)) return obj;
+  Object.freeze(obj);
+  if (Array.isArray(obj)) { for (let i = 0; i < obj.length; i += 1) deepFreeze(obj[i]); }
+  else { for (const k in obj) if (Object.hasOwn(obj, k)) deepFreeze(obj[k]); }
+  return obj;
+}
 
-function loadCachedJson(filePath, normalizeFn, { strict = false, bypassCache = false, clone = true } = {}) {
+function loadCachedJson(filePath, normalizeFn, { strict = false, bypassCache = false, clone = true, readonlySym = null, freezeReadonly = false, fastCloneFn = null } = {}) {
   let st;
-  try { st = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false }); }
+  try { st = fs.statSync(filePath, { throwIfNoEntry: false }); }
   catch (err) { if (strict) throw err; return normalizeFn(null); }
   if (!st) { jsonStatCache.delete(filePath); return normalizeFn(null); }
   const cached = !bypassCache ? jsonStatCache.get(filePath) : null;
-  if (cached && cached.ino === st.ino && cached.mtimeNs === st.mtimeNs && cached.size === st.size) return clone ? clonePlainJson(cached.data) : cached.data;
+  if (cached && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size) {
+    return clone ? clonePlainJson(cached.data) : (fastCloneFn ? fastCloneFn(cached.data) : cached.data);
+  }
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (!parsed || typeof parsed !== 'object') { if (strict) throw new Error(`Invalid JSON root object in ${filePath}`); return normalizeFn(null); }
-    const norm = normalizeFn(parsed);
-    if (jsonStatCache.size >= 32) jsonStatCache.delete(jsonStatCache.keys().next().value);
-    jsonStatCache.set(filePath, { ino: st.ino, mtimeNs: st.mtimeNs, size: st.size, data: norm });
-    return clone ? clonePlainJson(norm) : norm;
+    const norm = tagReadonly(normalizeFn(parsed), readonlySym);
+    if (freezeReadonly) deepFreeze(norm);
+    setBounded(jsonStatCache, filePath, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, data: norm }, 32);
+    return clone ? clonePlainJson(norm) : (fastCloneFn ? fastCloneFn(norm) : norm);
   } catch (err) { if (strict) throw err; return normalizeFn(null); }
 }
 
-function saveCachedJson(filePath, data) {
+function saveCachedJson(filePath, data, readonlySym = null, freezeReadonly = false) {
   writePrivateJsonAtomic(filePath, data);
   try {
-    const st = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
-    if (st) jsonStatCache.set(filePath, { ino: st.ino, mtimeNs: st.mtimeNs, size: st.size, data: clonePlainJson(data) });
-    else jsonStatCache.delete(filePath);
+    const st = fs.statSync(filePath, { throwIfNoEntry: false });
+    if (st) {
+      const stored = tagReadonly(clonePlainJson(data), readonlySym);
+      if (freezeReadonly) deepFreeze(stored);
+      setBounded(jsonStatCache, filePath, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, data: stored }, 32);
+    } else jsonStatCache.delete(filePath);
   } catch { jsonStatCache.delete(filePath); }
   return data;
 }
 
-export function ensureConfigDir() { const d = getConfigDir(); fs.mkdirSync(d, { recursive: true, mode: 0o700 }); try { fs.chmodSync(d, 0o700); } catch {} return d; }
-export const loadConfig = () => loadCachedJson(getConfigPath(), normalizeConfig);
-export const loadConfigReadonly = () => loadCachedJson(getConfigPath(), normalizeConfig, { clone: false });
-export const saveConfig = (cfg) => saveCachedJson(getConfigPath(), mergeConfig(DEFAULT_CONFIG, cfg));
-export const loadState = () => loadCachedJson(getStatePath(), normalizeState);
-export const loadStateReadonly = () => loadCachedJson(getStatePath(), normalizeState, { clone: false });
-export const saveState = (state) => saveCachedJson(getStatePath(), normalizeState(state));
+export function ensureConfigDir() { return ensureDir0700(getConfigDir(), 0o700); }
+export const loadConfig = () => loadCachedJson(getConfigPath(), normalizeConfig, { readonlySym: READONLY_CFG_SYM });
+export const loadConfigReadonly = () => loadCachedJson(getConfigPath(), normalizeConfig, { clone: false, readonlySym: READONLY_CFG_SYM, fastCloneFn: cloneConfigFast });
+export const saveConfig = (cfg) => saveCachedJson(getConfigPath(), mergeConfig(DEFAULT_CONFIG, cfg), READONLY_CFG_SYM, false);
+export const loadState = () => loadCachedJson(getStatePath(), normalizeState, { readonlySym: READONLY_STATE_SYM, freezeReadonly: true });
+export const loadStateReadonly = () => loadCachedJson(getStatePath(), normalizeState, { clone: false, readonlySym: READONLY_STATE_SYM, freezeReadonly: true });
+export const saveState = (state) => saveCachedJson(getStatePath(), normalizeState(state), READONLY_STATE_SYM, true);
 
 const BYPASS_LOCK_CACHE = process.platform === 'win32';
 const withLockedUpdate = (lockPath, loadFn, saveFn, mutator) => withFileLock(lockPath, () => { const latest = loadFn(); return typeof mutator === 'function' && mutator(latest) === false ? latest : saveFn(latest); });
-export const updateConfig = (mutator) => { const p = getPaths(); return withLockedUpdate(p.configLock, () => loadCachedJson(p.config, normalizeConfig, { strict: true, bypassCache: BYPASS_LOCK_CACHE }), saveConfig, mutator); };
-export const updateState = (mutator) => { const p = getPaths(); return withLockedUpdate(p.stateLock, () => loadCachedJson(p.state, normalizeState, { strict: true, bypassCache: BYPASS_LOCK_CACHE }), saveState, mutator); };
+export const updateConfig = (mutator) => { const p = getPaths(); return withLockedUpdate(p.configLock, () => loadCachedJson(p.config, normalizeConfig, { strict: true, bypassCache: BYPASS_LOCK_CACHE, readonlySym: READONLY_CFG_SYM }), saveConfig, mutator); };
+export const updateState = (mutator) => { const p = getPaths(); return withLockedUpdate(p.stateLock, () => loadCachedJson(p.state, normalizeState, { strict: true, bypassCache: BYPASS_LOCK_CACHE, readonlySym: READONLY_STATE_SYM }), saveState, mutator); };
+
+export function findBoundTopicForConversation(state, conversationId) {
+  const id = String(conversationId || '').trim();
+  if (!id) return null;
+  let best = null, bestAt = -1;
+  for (const [k, info] of Object.entries(state?.chats || {})) {
+    if (!k.includes('#') || !info || info.topicClosed) continue;
+    const { chatId, threadRootId } = parseSessionKey(k);
+    if (!chatId || !threadRootId) continue;
+    const matchType = info.conversationId === id ? 'cli' : (info.originDesktopSession?.id === id || info.pendingHandoff?.id === id) ? 'desktop' : '';
+    const at = Number(info.lastActiveAt || 0);
+    if (matchType && (!best || at > bestAt)) { bestAt = at; best = { sessionKey: k, chatId, threadRootId, chatState: info, matchType }; }
+  }
+  return best;
+}
+
+export function findLatestChatByConvId(chats, convId) {
+  let best = null, bestAt = -1;
+  for (const [k, c] of Object.entries(chats || {})) {
+    if (!c || c.conversationId !== convId) continue;
+    const at = Number(c.lastActiveAt || 0);
+    if (!best || at > bestAt) { best = [k, c]; bestAt = at; }
+  }
+  return best;
+}
 
 export function resolveOwnerOpenId(config, explicitOpenId = '') {
   const exp = String(explicitOpenId || '').trim(); if (exp) return exp;

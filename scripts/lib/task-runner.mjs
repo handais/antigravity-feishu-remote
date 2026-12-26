@@ -7,7 +7,7 @@ import { buildAcpPermissionCard } from './command-guard.mjs';
 import { getGeminiRoot } from './desktop-sessions.mjs';
 import { ASYNC_ORCHESTRATION_TOOLS, createAgySessionPool, isAsyncWorkflowPrompt } from './agy-session-pool.mjs';
 import { addMessageReaction, createStreamingCardSession, removeMessageReaction } from './cardkit-stream.mjs';
-import { enforceTempFullExpiry, formatTimeoutLabel, getOrCreateChatState, makeSessionKey, recordRecentConversation, resolveChatStateSnapshot, resolveEffectiveTimeoutSeconds, sendCardToTarget } from './bridge-helpers.mjs';
+import { clampFileBtnLabel, enforceTempFullExpiry, formatTimeoutLabel, getOrCreateChatState, makeSessionKey, recordRecentConversation, resolveChatStateSnapshot, resolveEffectiveTimeoutSeconds, sendCardToTarget } from './bridge-helpers.mjs';
 import { checkOriginDesktopDrift } from './mobile-handoff.mjs';
 import { detectTurnCommandBoard, formatCompactDuration, getActivePendingSchedule, hasRunningChildSubagents, readTranscriptCommandTelemetry } from './command-boards.mjs';
 import { readFileTail } from './io-utils.mjs';
@@ -15,7 +15,6 @@ import { readFileTail } from './io-utils.mjs';
 export const DEFAULT_CONTEXT_WARN_TOKENS = 200_000;
 export const DEFAULT_CONTEXT_CRITICAL_TOKENS = 500_000;
 const FILE_MODIFY_TOOL_RE = /^(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|apply_patch|notebook_edit)$/i;
-const clampFileBtnLabel = (filePath, max = 16) => { const base = path.basename(String(filePath || '')); if (base.length <= max) return base; const ext = path.extname(base); return ext && ext.length <= 6 && max - ext.length - 1 >= 4 ? `${base.slice(0, max - ext.length - 1)}…${ext}` : `${base.slice(0, max - 1)}…`; };
 const PERMISSION_DENIED_RE = /permission check failed|user denied permission|permission denied to run|requires approval|not allowed in (?:accept-edits|plan) mode|required the ["']?[\w-]+["']? permission|headless mode cannot prompt|auto-denied|permissions\.allow in settings\.json/i;
 const BOARD_STREAM_BTN = { swarm: { label: '🐝 看团队进度', value: { cmd: 'cmd_board', board: 'swarm' } }, goal: { label: '🎯 看目标进度', value: { cmd: 'cmd_board', board: 'goal' } }, schedule: { label: '⏰ 看定时任务', value: { cmd: 'cmd_board', board: 'schedule' } } };
 const BOARD_END_BTNS = {

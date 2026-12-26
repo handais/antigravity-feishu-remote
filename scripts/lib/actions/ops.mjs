@@ -83,20 +83,20 @@ export async function handleOpsAction(actionCtx) {
   if (cmd === 'notify_mode' || cmd === 'notify_idle') {
     if (cmd === 'notify_mode') {
       const m = arg.trim().toLowerCase(); if (!VALID_NOTIFY_MODES.includes(m)) return toastCardResponse('error', `无效提醒模式：${arg}`);
-      updateConfig((c) => { c.notifications.stopNotifyMode = m; c.notifications.stopHookEnabled = m !== 'off'; }); config.notifications.stopNotifyMode = m; config.notifications.stopHookEnabled = m !== 'off';
-      return toastCardResponse('success', m === 'on' ? '🔔 已设为始终提醒' : m === 'away' ? '🧠 已设为仅离开电脑时提醒' : '🔕 已关闭桌面端完成提醒', inplace ? buildNotifyCard({ config }) : null);
+      const nextCfg = updateConfig((c) => { c.notifications.stopNotifyMode = m; c.notifications.stopHookEnabled = m !== 'off'; }); actionCtx.config = nextCfg;
+      return toastCardResponse('success', m === 'on' ? '🔔 已设为始终提醒' : m === 'away' ? '🧠 已设为仅离开电脑时提醒' : '🔕 已关闭桌面端完成提醒', inplace ? buildNotifyCard({ config: nextCfg }) : null);
     }
     const sec = Number.isFinite(Number(arg)) ? Math.max(30, Math.min(1800, Math.round(Number(arg)))) : 120;
-    updateConfig((c) => { c.notifications.awayIdleSeconds = sec; c.notifications.stopNotifyMode = 'away'; c.notifications.stopHookEnabled = true; }); Object.assign(config.notifications, { awayIdleSeconds: sec, stopNotifyMode: 'away', stopHookEnabled: true });
-    return toastCardResponse('success', `🧠 已设为离开电脑 ≥ ${Math.max(1, Math.round(sec / 60))} 分钟才提醒`, inplace ? buildNotifyCard({ config }) : null);
+    const nextCfg = updateConfig((c) => { c.notifications.awayIdleSeconds = sec; c.notifications.stopNotifyMode = 'away'; c.notifications.stopHookEnabled = true; }); actionCtx.config = nextCfg;
+    return toastCardResponse('success', `🧠 已设为离开电脑 ≥ ${Math.max(1, Math.round(sec / 60))} 分钟才提醒`, inplace ? buildNotifyCard({ config: nextCfg }) : null);
   }
   if (cmd === 'timeout_menu') return respondCardOrSend({ inplace, sendToTarget, card: buildTimeoutCard({ chatState, config }), inplaceToast: '单轮超时设置', sendToast: '已打开单轮超时设置', errLabel: 'send timeout card' });
   if (cmd === 'timeout_set') {
     const sec = parseTimeoutArg(arg); if (sec === null) return toastCardResponse('error', `无效超时参数：${arg}`);
     if (String(value?.scope || 'global').trim().toLowerCase() === 'chat') { mut((t) => { t.timeoutSeconds = sec; }); return toastCardResponse('success', `⏱️ 本会话单轮超时已设为：${formatTimeoutLabel(sec)}`, inplace ? buildTimeoutCard({ chatState, config }) : null); }
-    updateConfig((c) => { c.agy.timeoutSeconds = sec; }); config.agy.timeoutSeconds = sec;
+    const nextCfg = updateConfig((c) => { c.agy.timeoutSeconds = sec; }); actionCtx.config = nextCfg;
     let cleared = false; mut((t) => { if (t.timeoutSeconds !== undefined && t.timeoutSeconds !== null) { delete t.timeoutSeconds; cleared = true; } delete chatState.timeoutSeconds; });
-    return toastCardResponse('success', cleared ? `⏱️ 全局单轮超时已设为：${formatTimeoutLabel(sec)}（已清除本会话覆盖）` : `⏱️ 全局单轮超时已设为：${formatTimeoutLabel(sec)}`, inplace ? buildTimeoutCard({ chatState, config }) : null);
+    return toastCardResponse('success', cleared ? `⏱️ 全局单轮超时已设为：${formatTimeoutLabel(sec)}（已清除本会话覆盖）` : `⏱️ 全局单轮超时已设为：${formatTimeoutLabel(sec)}`, inplace ? buildTimeoutCard({ chatState, config: nextCfg }) : null);
   }
   if (cmd === 'timeout_clear_override') { mut((t) => { delete t.timeoutSeconds; delete chatState.timeoutSeconds; }); return toastCardResponse('success', `↩️ 已清除本会话覆盖，恢复跟随全局默认（${formatTimeoutLabel(config?.agy?.timeoutSeconds ?? 3600)}）`, inplace ? buildTimeoutCard({ chatState, config }) : null); }
   if (cmd === 'safe_restart' || cmd === 'rollback_exec') {

@@ -4,14 +4,12 @@ import { resolveRiskyApprovalEnabled, updateConfig } from '../config.mjs';
 import { filterSensitiveGitDiff, isSensitiveFilePath } from '../security.mjs';
 import { buildCard, buildSystemSettingsCard, chunkButtons, sendLocalMedia } from '../feishu-api.mjs';
 import { buildGoalBoardCard } from '../command-boards.mjs';
-import { collectTurnDiffAsync, formatUptime, respondCardOrSend, toastCardResponse } from '../bridge-helpers.mjs';
+import { clampFileBtnLabel as clampFileBtn, collectTurnDiffAsync, formatUptime, respondCardOrSend, toastCardResponse } from '../bridge-helpers.mjs';
 import { getLocalPluginVersionLabel } from '../plugin-update.mjs';
 import { buildAcpPermissionCard, buildApprovalCard, readApprovalRequest, tryWriteApprovalDecisionExclusive } from '../command-guard.mjs';
 import { buildAskQuestionCard, readAskDecision, readAskRequest, resolveSelectedAnswers, toggleAskSelection, tryWriteAskDecisionExclusive } from '../ask-question-bridge.mjs';
 
 export { isSensitiveFilePath };
-
-const clampFileBtn = (f, max = 16) => { const b = path.basename(String(f || '')); if (b.length <= max) return b; const ext = path.extname(b); return ext && ext.length <= 6 && max - ext.length - 1 >= 4 ? `${b.slice(0, max - ext.length - 1)}…${ext}` : `${b.slice(0, max - 1)}…`; };
 const renderResolvedAsk = (req, rec) => { const st = String(rec?.status || 'expired'); return st === 'answered' ? toastCardResponse('info', '该选择题已提交过', buildAskQuestionCard({ request: req, status: 'answered', answers: rec?.answers, decidedBy: rec?.decidedBy || '' })) : st === 'cancelled' ? toastCardResponse('info', '已切换为文字回复', buildAskQuestionCard({ request: req, status: 'cancelled' })) : toastCardResponse('warning', '⏱️ 该选项等待已超时', buildAskQuestionCard({ request: req, status: 'expired' })); };
 function checkAskExpiry(askId, req) {
   const ex = readAskDecision(askId); if (ex) return renderResolvedAsk(req, ex);
@@ -89,8 +87,8 @@ export async function handleArtifactAction(actionCtx) {
   }
   if (cmd === 'guard_toggle') {
     const req = arg.trim().toLowerCase(), next = req === 'on' ? true : req === 'off' ? false : !resolveRiskyApprovalEnabled(config);
-    updateConfig((c) => { c.security.riskyCommandApproval = next ? 'on' : 'off'; }); config.security.riskyCommandApproval = next ? 'on' : 'off';
-    const card = !inplace ? null : value?.fromSystem ? buildSystemSettingsCard({ config, chatState, isRunning: actionCtx.anyBusy?.() || false, uptimeText: formatUptime(Date.now() - (actionCtx.startedAt || Date.now())), pluginVersion: getLocalPluginVersionLabel() }) : value?.board === 'goal' ? buildGoalBoardCard({ chatState, config, isRunning: Boolean(actionCtx.isRunning) }) : renderPanel();
+    const nextCfg = updateConfig((c) => { c.security.riskyCommandApproval = next ? 'on' : 'off'; }); actionCtx.config = nextCfg;
+    const card = !inplace ? null : value?.fromSystem ? buildSystemSettingsCard({ config: nextCfg, chatState, isRunning: actionCtx.anyBusy?.() || false, uptimeText: formatUptime(Date.now() - (actionCtx.startedAt || Date.now())), pluginVersion: getLocalPluginVersionLabel() }) : value?.board === 'goal' ? buildGoalBoardCard({ chatState, config: nextCfg, isRunning: Boolean(actionCtx.isRunning) }) : renderPanel();
     return toastCardResponse(next ? 'success' : 'warning', next ? '🛡️ 已开启高危命令飞书审批' : '⚪ 已关闭高危命令飞书审批', card);
   }
   return null;

@@ -1,16 +1,34 @@
-import crypto from 'node:crypto';
-import path from 'node:path';
 import { ensureConfigDir, getApprovalsDir } from './config.mjs';
-import { pollForDecision, readJsonSafe, withFileLock, writeExclusiveJson, writePrivateJsonAtomic } from './io-utils.mjs';
+import { createFileDecisionStore, readJsonSafe, truncateSafe, withFileLock, writePrivateJsonAtomic } from './io-utils.mjs';
 import { buildCard, buildSectionedCard, chunkButtons, sanitizeForFeishuMarkdown } from './card-primitives.mjs';
 
-const ASK_ID_RE = /^ask-[a-z0-9]{4,24}-[a-f0-9]{6,12}$/i;
 const VALID_STATUS = new Set(['answered', 'cancelled', 'expired']);
 const BADGES = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣'];
 const badge = (i) => BADGES[i] || `${i + 1}.`;
-const clipLbl = (raw, n = 14) => { const c = String(raw || '').replace(/\s+/g, ' ').trim(); return !c ? '选项' : c.length <= n ? c : `${c.slice(0, n - 1)}…`; };
+const clipLbl = (raw, n = 14) => { const c = String(raw || '').replace(/\s+/g, ' ').trim(); return !c ? '选项' : truncateSafe(c, n); };
 
-export const assertValidAskId = (id) => { const c = String(id || '').trim(); if (!ASK_ID_RE.test(c)) throw new Error(`Invalid ask-question request id: ${id}`); return c; };
+const askStore = createFileDecisionStore({
+  prefix: 'ask',
+  idRe: /^ask-[a-z0-9]{4,24}-[a-f0-9]{6,12}$/i,
+  label: 'ask-question request',
+  getDir: getApprovalsDir,
+  ensureDir: ensureConfigDir,
+  includeLockPath: true,
+  lockMeta: true,
+  swallowInvalidId: false,
+  isValidDecision: (p) => VALID_STATUS.has(String(p?.status || '')),
+  makeDecision: (cleanId, { status, answers = [], decidedBy = '' } = {}) => {
+    const norm = String(status || '').trim().toLowerCase();
+    if (!VALID_STATUS.has(norm)) throw new Error(`Invalid ask decision status: ${status}`);
+    return { id: cleanId, status: norm, answers: Array.isArray(answers) ? answers : [], decidedBy: String(decidedBy || ''), decidedAt: Date.now() };
+  },
+  formatDecision: (r) => ({ decided: r.status === 'answered', cancelled: r.status === 'cancelled', timedOut: r.status === 'expired', status: r.status, answers: Array.isArray(r.answers) ? r.answers : [], decidedBy: r.decidedBy || '' }),
+  makeExpiredOpts: () => ({ status: 'expired', answers: [], decidedBy: '' }),
+  makeExpiredOutcome: () => ({ decided: false, cancelled: false, timedOut: true, status: 'expired', answers: [], decidedBy: '' }),
+  defaultTimeoutMs: 240_000,
+});
+
+export const assertValidAskId = (id) => askStore.assertValidId(id);
 
 export function normalizeAskQuestions(raw) {
   let list = raw;
@@ -26,34 +44,21 @@ export function normalizeAskQuestions(raw) {
   return out;
 }
 
-export function getAskPaths(id) {
-  const c = assertValidAskId(id), dir = getApprovalsDir();
-  return { reqPath: path.join(dir, `${c}.req.json`), resPath: path.join(dir, `${c}.res.json`), lockPath: path.join(dir, `${c}.lock`) };
-}
+export const getAskPaths = (id) => askStore.getPaths(id);
 
 export function createAskRequest({ questions, cwd = '', chatId = '', openId = '', sessionKey = '', threadRootId = '', timeoutSeconds = 240 }) {
   const norm = normalizeAskQuestions(questions);
   if (!norm.length) throw new Error('Cannot create ask request without valid questions/options.');
-  const id = `ask-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-  const req = { id, questions: norm, selected: Object.fromEntries(norm.map((_, i) => [String(i), []])), cwd: String(cwd || ''), chatId: String(chatId || ''), openId: String(openId || ''), sessionKey: String(sessionKey || ''), threadRootId: String(threadRootId || ''), messageId: '', timeoutSeconds: Math.max(30, Math.min(280, Number(timeoutSeconds) || 240)), createdAt: Date.now() };
-  ensureConfigDir();
-  writePrivateJsonAtomic(getAskPaths(id).reqPath, req);
-  return req;
-}
-
-export const readAskRequest = (id) => { const p = readJsonSafe(getAskPaths(id).reqPath, null); return p && typeof p === 'object' ? p : null; };
-export const readAskDecision = (id) => { const p = readJsonSafe(getAskPaths(id).resPath, null); return p && VALID_STATUS.has(String(p.status || '')) ? p : null; };
-
-export function updateAskRequestMeta(id, patch = {}) {
-  const { reqPath, lockPath } = getAskPaths(id);
-  return withFileLock(lockPath, () => {
-    const ex = readJsonSafe(reqPath, null);
-    if (!ex || typeof ex !== 'object') return null;
-    const upd = { ...ex, ...patch };
-    writePrivateJsonAtomic(reqPath, upd);
-    return upd;
+  return askStore.writeRequest({
+    id: askStore.newId(), questions: norm, selected: Object.fromEntries(norm.map((_, i) => [String(i), []])),
+    cwd: String(cwd || ''), chatId: String(chatId || ''), openId: String(openId || ''), sessionKey: String(sessionKey || ''),
+    threadRootId: String(threadRootId || ''), messageId: '', timeoutSeconds: Math.max(30, Math.min(280, Number(timeoutSeconds) || 240)), createdAt: Date.now(),
   });
 }
+
+export const readAskRequest = (id) => askStore.readRequest(id);
+export const readAskDecision = (id) => askStore.readDecision(id);
+export const updateAskRequestMeta = (id, patch = {}) => askStore.updateRequestMeta(id, patch);
 
 export function toggleAskSelection(id, qIdx, optIdx) {
   const qi = Number(qIdx), oi = Number(optIdx);
@@ -85,25 +90,8 @@ export function resolveSelectedAnswers(request) {
   return { complete: qs.length > 0 && missingIndex === -1, missingIndex, answers };
 }
 
-export function tryWriteAskDecisionExclusive(id, { status, answers = [], decidedBy = '' } = {}) {
-  const norm = String(status || '').trim().toLowerCase();
-  if (!VALID_STATUS.has(norm)) throw new Error(`Invalid ask decision status: ${status}`);
-  ensureConfigDir();
-  const record = { id: assertValidAskId(id), status: norm, answers: Array.isArray(answers) ? answers : [], decidedBy: String(decidedBy || ''), decidedAt: Date.now() };
-  const res = writeExclusiveJson(getAskPaths(id).resPath, record);
-  return res?.written ? { written: true, record, existing: null } : { written: false, record: null, existing: readAskDecision(id) };
-}
-
-export async function waitForAskDecision(id, { timeoutMs = 240_000, pollMs = 300 } = {}) {
-  const { resPath } = getAskPaths(id);
-  const fmt = (r) => ({ decided: r.status === 'answered', cancelled: r.status === 'cancelled', timedOut: r.status === 'expired', status: r.status, answers: Array.isArray(r.answers) ? r.answers : [], decidedBy: r.decidedBy || '' });
-  const readDirect = () => { const p = readJsonSafe(resPath, null); return p && VALID_STATUS.has(String(p.status || '')) ? fmt(p) : null; };
-  return pollForDecision(
-    path.dirname(resPath), path.basename(resPath), readDirect,
-    () => { const c = tryWriteAskDecisionExclusive(id, { status: 'expired', answers: [], decidedBy: '' }); return !c.written && c.existing ? fmt(c.existing) : { decided: false, cancelled: false, timedOut: true, status: 'expired', answers: [], decidedBy: '' }; },
-    { timeoutMs: Math.max(50, Number(timeoutMs) || 240_000), pollMs: Math.max(30, Math.min(1000, Number(pollMs) || 300)) },
-  );
-}
+export const tryWriteAskDecisionExclusive = (id, opts) => askStore.tryWriteDecisionExclusive(id, opts);
+export const waitForAskDecision = (id, opts) => askStore.waitForDecision(id, opts);
 
 export function formatAskHookReason(request, outcome) {
   const sec = Math.max(30, Number(request?.timeoutSeconds) || 240);

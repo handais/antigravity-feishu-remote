@@ -6,6 +6,7 @@ import readline from 'node:readline';
 import { detectAgyBin, resolveRiskyApprovalEnabled } from './config.mjs';
 import { classifyCommandRisk, classifyWritePathRisk, extractApplyPatchPaths } from './command-guard.mjs';
 import { isSensitiveFilePath } from './security.mjs';
+import { setBounded } from './io-utils.mjs';
 import { buildChildEnv, isChildAlive, isSafeCliConversationId, isValidModelName, killChildTree, normalizeAddDirs, prepareSpawnTarget, scheduleSigkill, seedAgyModelsCache, summarizeToolParameters } from './agy-runner.mjs';
 import { hasActiveScheduleInTurn } from './agy-session-pool.mjs';
 
@@ -27,6 +28,9 @@ function resolveMediaSpec(item) {
   return null;
 }
 
+const isValidMediaStat = (st, total) => Boolean(st?.isFile?.() && st.size > 0 && st.size <= MAX_MEDIA_BYTES && total + st.size <= MAX_TOTAL_BYTES);
+const finalizeAcpBlocks = (prompt, blocks) => { const base = String(prompt ?? ''); return [{ type: 'text', text: blocks.length ? `${base}${MULTIMODAL_HINT}` : base }, ...blocks]; };
+
 export function buildAcpPromptBlocks(prompt, mediaFiles = []) {
   const blocks = [];
   let total = 0;
@@ -35,13 +39,12 @@ export function buildAcpPromptBlocks(prompt, mediaFiles = []) {
     const spec = resolveMediaSpec(item); if (!spec) continue;
     try {
       const st = fs.statSync(spec.localPath);
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_MEDIA_BYTES || total + st.size > MAX_TOTAL_BYTES) continue;
+      if (!isValidMediaStat(st, total)) continue;
       blocks.push({ type: spec.type, data: fs.readFileSync(spec.localPath).toString('base64'), mimeType: spec.mimeType });
       total += st.size;
     } catch {}
   }
-  const base = String(prompt ?? '');
-  return [{ type: 'text', text: blocks.length ? `${base}${MULTIMODAL_HINT}` : base }, ...blocks];
+  return finalizeAcpBlocks(prompt, blocks);
 }
 
 export async function buildAcpPromptBlocksAsync(prompt, mediaFiles = []) {
@@ -52,13 +55,12 @@ export async function buildAcpPromptBlocksAsync(prompt, mediaFiles = []) {
     const spec = resolveMediaSpec(item); if (!spec) continue;
     try {
       const st = await fs.promises.stat(spec.localPath);
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_MEDIA_BYTES || total + st.size > MAX_TOTAL_BYTES) continue;
+      if (!isValidMediaStat(st, total)) continue;
       blocks.push({ type: spec.type, data: (await fs.promises.readFile(spec.localPath)).toString('base64'), mimeType: spec.mimeType });
       total += st.size;
     } catch {}
   }
-  const base = String(prompt ?? '');
-  return [{ type: 'text', text: blocks.length ? `${base}${MULTIMODAL_HINT}` : base }, ...blocks];
+  return finalizeAcpBlocks(prompt, blocks);
 }
 
 export const isAcpUnsupportedError = (err) => Boolean(err && (err.acpUnsupported === true || err.code === 'ACP_UNSUPPORTED'));
@@ -100,26 +102,94 @@ export function resolveAcpEffortValue(requestedEffort, configOptions = []) {
 
 export const mapModeToAcp = (mode) => { const m = String(mode || 'auto').trim().toLowerCase(); return m === 'full' ? 'auto' : ['default', 'accept-edits', 'auto', 'plan'].includes(m) ? m : 'auto'; };
 
+const PERM_REJECT_RE = /reject|deny|cancel|decline|refuse|disallow/i;
+const PERM_ALLOW_RE = /(?<!dis)allow|approve|proceed|accept|permit|grant|yes|confirm/i;
+
 export function pickPermissionOptionId(options = [], wantAllow = true) {
   const list = Array.isArray(options) ? options : [];
+  const label = (o) => `${o?.kind || ''} ${o?.optionId || ''} ${o?.name || ''}`;
   if (wantAllow) {
-    return (list.find((o) => o?.kind === 'allow_once') || list.find((o) => /allow/i.test(`${o?.optionId || ''} ${o?.name || ''}`)) || list.find((o) => !/reject|deny|cancel/i.test(`${o?.kind || ''} ${o?.optionId || ''} ${o?.name || ''}`)))?.optionId || '';
+    return (
+      list.find((o) => o?.kind === 'allow_once')
+      || list.find((o) => !PERM_REJECT_RE.test(label(o)) && /(?<!dis)allow/i.test(`${o?.optionId || ''} ${o?.name || ''}`))
+      || list.find((o) => !PERM_REJECT_RE.test(label(o)))
+    )?.optionId || '';
   }
-  return (list.find((o) => o?.kind === 'reject_once') || list.find((o) => /reject|deny|cancel/i.test(`${o?.kind || ''} ${o?.optionId || ''} ${o?.name || ''}`)) || [...list].reverse().find((o) => !/allow/i.test(`${o?.kind || ''} ${o?.optionId || ''} ${o?.name || ''}`)))?.optionId || '';
+  // Strictly fail-closed (F-CE2): NEVER select an allow/approve/proceed/yes/confirm option when rejecting.
+  return (
+    list.find((o) => o?.kind === 'reject_once')
+    || list.find((o) => o?.kind === 'reject_always')
+    || list.find((o) => PERM_REJECT_RE.test(label(o)) && !PERM_ALLOW_RE.test(label(o)) && !/^allow/i.test(String(o?.kind || '')))
+  )?.optionId || '';
 }
 
-function isRiskyAcpToolCall(toolName, args, cwd, toolTitle = '') {
-  const cmd = String(args?.CommandLine || args?.command || args?.cmd || '').trim();
-  if (cmd && (SHELL_TOOL_RE.test(toolName) || SHELL_TOOL_RE.test(toolTitle) || /exec|bash|shell|cmd|terminal/i.test(`${toolName} ${toolTitle}`) || !toolName || toolName === 'tool')) {
-    if (classifyCommandRisk(cmd).risky) return true;
+function parseToolArgs(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    let cur = raw.trim();
+    for (let depth = 0; depth < 4 && typeof cur === 'string'; depth += 1) {
+      const t = cur.trim();
+      if (!t) return {};
+      if (t.startsWith('{') || t.startsWith('"')) {
+        try {
+          const p = JSON.parse(t);
+          if (p && typeof p === 'object' && !Array.isArray(p)) return p;
+          if (typeof p === 'string') { cur = p; continue; }
+        } catch {
+          return { _rawText: t };
+        }
+      }
+      return { _rawText: t };
+    }
+    return typeof cur === 'string' && cur.trim() ? { _rawText: cur.trim() } : {};
   }
-  const target = String(args?.Path || args?.TargetFile || args?.file_path || args?.path || args?.target_file || args?.FilePath || '').trim();
-  if (target && (WRITE_TOOL_RE.test(toolName) || WRITE_TOOL_RE.test(toolTitle) || /edit|write|patch|delete|move|rename/i.test(`${toolName} ${toolTitle}`))) {
-    if (classifyWritePathRisk(target, { baseCwd: cwd }).risky) return true;
+  return {};
+}
+
+function extractRawArgFragments(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return [];
+  const out = [s];
+  const unesc = (v) => v.replace(/\\(["\\/nrt])/g, (_, ch) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch));
+  for (const m of s.matchAll(/["']?(?:CommandLine|command|cmd|script|Path|TargetFile|file_path|path|target_file|FilePath|patch|Patch)["']?\s*[:=]\s*"((?:[^"\\]|\\.)*)(?:"|$)/gi)) {
+    const v = unesc(m[1]).trim();
+    if (v) out.push(v);
   }
-  const patchText = args?.patch || args?.Patch || '';
+  for (const m of s.matchAll(/["']?(?:CommandLine|command|cmd|script|Path|TargetFile|file_path|path|target_file|FilePath|patch|Patch)["']?\s*[:=]\s*'([^']*)(?:'|$)/gi)) {
+    const v = m[1].trim();
+    if (v) out.push(v);
+  }
+  return out;
+}
+
+function isRiskyAcpToolCall(toolName, rawArgs, cwd, toolTitle = '') {
+  const args = parseToolArgs(rawArgs);
+  const rawText = typeof args._rawText === 'string' ? args._rawText.trim() : '';
+  const isMalformedJson = Boolean(rawText && (rawText.startsWith('{') || rawText.startsWith('"')));
+  const isShellTool = SHELL_TOOL_RE.test(toolName) || SHELL_TOOL_RE.test(toolTitle) || /exec|bash|shell|cmd|terminal/i.test(`${toolName} ${toolTitle}`) || !toolName || toolName === 'tool';
+  const isWriteTool = WRITE_TOOL_RE.test(toolName) || WRITE_TOOL_RE.test(toolTitle) || /edit|write|patch|delete|move|rename/i.test(`${toolName} ${toolTitle}`);
+  const cmd = String(args.CommandLine || args.command || args.cmd || rawText || '').trim();
+  if (isShellTool) {
+    if (cmd && classifyCommandRisk(cmd).risky) return true;
+    if (rawText) {
+      for (const frag of extractRawArgFragments(rawText)) if (classifyCommandRisk(frag).risky) return true;
+      if (isMalformedJson) return true;
+    }
+  }
+  const target = String(args.Path || args.TargetFile || args.file_path || args.path || args.target_file || args.FilePath || rawText || '').trim();
+  if (isWriteTool) {
+    if (target && classifyWritePathRisk(target, { baseCwd: cwd }).risky) return true;
+    if (rawText) {
+      for (const frag of extractRawArgFragments(rawText)) if (classifyWritePathRisk(frag, { baseCwd: cwd }).risky) return true;
+      if (isMalformedJson) return true;
+    }
+  }
+  const patchText = args.patch || args.Patch || rawText || '';
   if (patchText) {
     for (const p of extractApplyPatchPaths(patchText)) if (classifyWritePathRisk(p, { baseCwd: cwd }).risky) return true;
+    if (rawText && rawText.includes('\\n')) {
+      for (const p of extractApplyPatchPaths(rawText.replace(/\\n/g, '\n'))) if (classifyWritePathRisk(p, { baseCwd: cwd }).risky) return true;
+    }
   }
   return false;
 }
@@ -155,7 +225,7 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
   const handlePermissionRequest = async (targetProc, msg) => {
     const params = msg?.params || {}, sessionId = String(params.sessionId || '').trim(), options = Array.isArray(params.options) ? params.options : [], toolCall = params.toolCall || {}, turn = activeTurns.get(sessionId);
     const reply = (allow) => { const optId = pickPermissionOptionId(options, allow); try { writeJsonLine(targetProc.child, { jsonrpc: '2.0', id: msg.id, result: { outcome: optId ? { outcome: 'selected', optionId: optId } : { outcome: 'cancelled' } } }); } catch {} };
-    const effectiveMode = String(turn?.effectiveMode || 'auto').toLowerCase(), toolName = String(toolCall.name || toolCall.kind || 'tool').trim(), toolTitle = String(toolCall.title || '').trim(), args = toolCall.args || toolCall.rawInput || {};
+    const effectiveMode = String(turn?.effectiveMode || 'auto').toLowerCase(), toolName = String(toolCall.name || toolCall.kind || 'tool').trim(), toolTitle = String(toolCall.title || '').trim(), args = parseToolArgs(toolCall.args ?? toolCall.rawInput);
     if (effectiveMode === 'plan') return reply(false);
     if (effectiveMode === 'full' && !(resolveRiskyApprovalEnabled(turn?.config) && isRiskyAcpToolCall(toolName, args, turn?.cwd || '', toolTitle))) return reply(true);
     if (typeof turn?.onPermissionRequest !== 'function') return reply(false);
@@ -195,7 +265,7 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
     }
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const callId = String(update.toolCallId || '').trim() || `tc-${turn.stepSeq + 1}`, toolName = String(update.name || update.kind || 'tool').trim();
-      const params = update.args && typeof update.args === 'object' ? update.args : (update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : null);
+      const parsedParams = parseToolArgs(update.args ?? update.rawInput), params = Object.keys(parsedParams).length ? parsedParams : null;
       const summary = summarizeToolParameters(toolName, params, update.title || ''), status = String(update.status || '').toLowerCase();
       let rec = turn.seenTools.get(callId);
       if (!rec) { rec = { stepIndex: ++turn.stepSeq, toolName, summary, parameters: params, startedAt: Date.now(), finished: false }; turn.seenTools.set(callId, rec); turn.toolsUsed.push(toolName); turn.onEvent?.({ kind: 'tool_start', stepIndex: rec.stepIndex, toolName, summary, parameters: params }); }
@@ -268,6 +338,7 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
         throw err;
       }
     })();
+    entry.initPromise.catch(() => {});
     await entry.initPromise;
     return entry;
   };
@@ -357,6 +428,8 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
       if (activeTurns.get(sessionId) === turn) activeTurns.delete(sessionId);
       if (shouldRestorePlan && sess.mode !== 'plan' && isChildAlive(targetProc.child)) await setConfigOpt(targetProc, sess, 'mode', 'plan').then(() => { sess.mode = 'plan'; }).catch(() => {});
       sess.lastUsedAt = Date.now();
+      // Formal bound (F-CE18): loadedSessions.size <= max(maxLoadedSessions, activeTurns.size + resumingSessions.size); reclaim burst idle sessions promptly.
+      if (loadedSessions.size > maxLoadedSessions && isChildAlive(targetProc.child)) void evictIfNeeded(targetProc, maxLoadedSessions + 1).catch(() => {});
     }
   };
 
@@ -365,7 +438,7 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
     if (!cid) return runTurnUnlocked(opts);
     const next = (sessionChains.get(cid) || Promise.resolve()).catch(() => {}).then(() => runTurnUnlocked(opts));
     sessionChains.set(cid, next);
-    next.finally(() => { if (sessionChains.get(cid) === next) sessionChains.delete(cid); });
+    next.finally(() => { if (sessionChains.get(cid) === next) sessionChains.delete(cid); }).catch(() => {});
     return next;
   };
 
@@ -376,8 +449,7 @@ export function createAgyAcpClient({ maxLoadedSessions = MAX_LOADED_SESSIONS, in
     entry.resolved = true; clearTimeout(entry.timer); pendingPermissions.delete(permId);
     const norm = decision === 'allow' ? 'allow' : 'deny';
     entry.decision = norm; entry.decidedBy = decidedBy;
-    if (resolvedPermissions.size >= 32) resolvedPermissions.delete(resolvedPermissions.keys().next().value);
-    resolvedPermissions.set(permId, { request: entry.request, decision: norm, decidedBy, at: Date.now() });
+    setBounded(resolvedPermissions, permId, { request: entry.request, decision: norm, decidedBy, at: Date.now() }, 32);
     entry.resolve({ decision: norm, expired: false, decidedBy });
     return { found: true, alreadyResolved: false, request: entry.request, decision: norm };
   };

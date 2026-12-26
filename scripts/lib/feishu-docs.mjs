@@ -1,6 +1,8 @@
 import { assertLarkOk, splitMarkdownChunks, unwrapLarkError } from './feishu-api.mjs';
+import { safeSliceUtf16 } from './io-utils.mjs';
 
 const DOC_URL_RE = /https?:\/\/((?:[a-zA-Z0-9-]+\.)*(?:feishu\.cn|larksuite\.com))\/(docx|wiki)\/([a-zA-Z0-9_-]+)/gi;
+const FEISHU_DOC_HOST_RE = /(?:^|\.)(?:feishu\.cn|larksuite\.com)$/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hostFor = (d) => (String(d || '').toLowerCase() === 'lark' ? 'larksuite.com' : 'feishu.cn');
 async function larkCall(op, fn) { let res; try { res = await fn(); } catch (err) { throw unwrapLarkError(err, op); } assertLarkOk(res, op); return res; }
@@ -17,9 +19,20 @@ export function extractFeishuDocLinks(text) {
 
 export function parseDocTarget(input, domain = 'feishu') {
   const t = String(input || '').trim(); if (!t) throw new Error('Missing Feishu document URL or token.');
+  if (/^https?:\/\//i.test(t)) {
+    let u;
+    try { u = new URL(t); } catch { throw new Error(`Invalid Feishu document target: ${t}`); }
+    if (!FEISHU_DOC_HOST_RE.test(u.hostname)) throw new Error(`Invalid Feishu document target: ${t}`);
+    const m = u.pathname.match(/^\/(docx|wiki)\/([a-zA-Z0-9_-]+)/i);
+    if (!m) throw new Error(`Invalid Feishu document target: ${t}`);
+    const kind = m[1].toLowerCase(), token = m[2], host = u.hostname;
+    return { kind, token, host, url: `https://${host}/${kind}/${token}` };
+  }
   const links = extractFeishuDocLinks(t); if (links.length) return links[0];
-  const token = t.replace(/[^a-zA-Z0-9_-]/g, ''); if (!token) throw new Error(`Invalid Feishu document target: ${t}`);
-  const host = hostFor(domain); return { kind: 'docx', token, host, url: `https://${host}/docx/${token}` };
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t) || t.includes('://') || !/^[a-zA-Z0-9_-]+$/.test(t)) {
+    throw new Error(`Invalid Feishu document target: ${t}`);
+  }
+  const host = hostFor(domain); return { kind: 'docx', token: t, host, url: `https://${host}/docx/${t}` };
 }
 
 async function resolveDocxIdFromTarget(client, parsed) {
@@ -51,7 +64,7 @@ export async function fetchFeishuDocComments(client, documentId) {
   return { comments, commentsWarning: !comments.length && warnings.length ? warnings[0] : '' };
 }
 
-const formatCommentsSection = (comments) => !comments?.length ? '' : ['---', `【文档批注与评论（共 ${comments.length} 条）】`, ...comments.flatMap((c, i) => [`${i + 1}. [${c.isWhole ? '全文评论' : '划词批注'} · ${c.isSolved ? '已解决' : '未解决'}] ${c.quote ? `引用「${c.quote.replace(/\s+/g, ' ').slice(0, 120)}」` : ''}`.trim(), ...c.replies.map((r) => `   - ${r.text.replace(/\s+/g, ' ')}`)])].join('\n');
+const formatCommentsSection = (comments) => !comments?.length ? '' : ['---', `【文档批注与评论（共 ${comments.length} 条）】`, ...comments.flatMap((c, i) => [`${i + 1}. [${c.isWhole ? '全文评论' : '划词批注'} · ${c.isSolved ? '已解决' : '未解决'}] ${c.quote ? `引用「${safeSliceUtf16(c.quote.replace(/\s+/g, ' '), 0, 120)}」` : ''}`.trim(), ...c.replies.map((r) => `   - ${r.text.replace(/\s+/g, ' ')}`)])].join('\n');
 
 export async function readFeishuDoc(client, target, { maxChars = 24000, domain = 'feishu', includeComments = true } = {}) {
   const parsed = parseDocTarget(target, domain), documentId = await resolveDocxIdFromTarget(client, parsed);

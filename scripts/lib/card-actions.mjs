@@ -1,5 +1,5 @@
 import { listAgyModels } from './agy-runner.mjs';
-import { loadConfig, loadState, resolveRiskyApprovalEnabled, updateConfig, updateState } from './config.mjs';
+import { loadConfigReadonly, loadStateReadonly, resolveRiskyApprovalEnabled, updateConfig, updateState } from './config.mjs';
 import { buildAgySkillsCard, buildCard, buildControlPanelCard, buildDesktopSessionsCard, buildDirsCard, buildEffortCard, buildGitStatusCard, buildNewSessionCard, buildNotifyCard, buildQueueListCard, buildRunningTasksCard, buildScopesCard, buildTasksCard, buildUsageCard, getActivePendingCommand, patchCard, recordPanelActionUsage, refreshDisabledPluginsInBackground, resolvePanelActionKey, stampCardThreadRoot } from './feishu-api.mjs';
 import { defaultUsageTracker } from './agy-usage.mjs';
 import { listDesktopSessions } from './desktop-sessions.mjs';
@@ -7,7 +7,8 @@ import { queryAppScopes } from './feishu-docs.mjs';
 import { buildOAuthAuthorizeUrl, getUserAuthStatus, listFeishuTasks } from './feishu-tasks.mjs';
 import { buildHandoffCard, copyToSystemClipboardAsync, readMobileSession, writeHandoffSnapshot } from './mobile-handoff.mjs';
 import { runPreflightCheckAsync, scheduleDaemonSelfRestart, writePendingRestartNotice } from './self-ops.mjs';
-import { buildCurrentOpsCard, buildModelsCard, buildSessionsCard, collectGitInfoAsync, enforceTempFullExpiry, formatHelpMarkdown, formatUptime, getOrCreateChatState, makeSessionKey, resetChatToNewSession, sendCardToTarget, toastCardResponse } from './bridge-helpers.mjs';
+import { buildCurrentOpsCard, buildModelsCard, buildSessionsCard, collectGitInfoAsync, enforceTempFullExpiry, formatHelpMarkdown, formatUptime, getOrCreateChatState, makeSessionKey, resetChatToNewSession, resolveChatStateSnapshot, sendCardToTarget, toastCardResponse } from './bridge-helpers.mjs';
+import { setBounded } from './io-utils.mjs';
 import { handleDesktopAction } from './actions/desktop.mjs';
 import { handleArtifactAction } from './actions/artifacts.mjs';
 import { handleOpsAction } from './actions/ops.mjs';
@@ -18,7 +19,7 @@ import { buildGoalBoardCard, buildPlanBoardCard, buildScheduleBoardCard, buildSw
 
 const ACTION_HANDLERS = [handleDesktopAction, handleArtifactAction, handleOpsAction, handleTaskAndQueueAction, handleCommandBoardAction, handleWorkspaceAndSessionAction];
 const withTimeout = (p, ms) => { let t = null; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`Timed out after ${ms}ms`)), ms); })]).finally(() => { if (t !== null) clearTimeout(t); }); };
-const cacheNonThreadCard = (map, id, chatId) => { if (!map || !id) return; if (map.size >= 1500) { const k = map.keys().next().value; if (k !== undefined) map.delete(k); } map.set(id, { sessionKey: '', threadRootId: '', chatId }); };
+const cacheNonThreadCard = (map, id, chatId) => { if (map && id) setBounded(map, id, { sessionKey: '', threadRootId: '', chatId }, 1500); };
 
 export async function runWithinCallbackBudget({ client, openMessageId = '', inplace = false, threadRootId = '', sendToTarget, pendingToast = '⏳ 正在处理...', workFn, budgetMs = 1800 }) {
   let timedOut = false, timer = null;
@@ -44,10 +45,10 @@ export async function handleCardAction(ctx, rawEvent) {
   const startedCallback = Date.now(), { client, startedAt, bootCodeHash, activeRuns, chatQueues, lastTaskByChat, cardThreadMap, recordCardThread = () => {}, runner, stopWsForRestart } = ctx;
   const payload = rawEvent?.action ? rawEvent : rawEvent?.event || rawEvent, openId = payload?.operator?.open_id || '', chatId = payload?.context?.open_chat_id || payload?.open_chat_id || '', openMessageId = payload?.context?.open_message_id || payload?.open_message_id || '';
   let value = payload?.action?.value ?? {}; if (typeof value === 'string') { try { value = JSON.parse(value); } catch { value = {}; } }
-  const config = loadConfig(), allowed = config.security.allowedOpenIds || [];
+  const config = loadConfigReadonly(), allowed = config.security.allowedOpenIds || [];
   if (!openId || !allowed.length || !allowed.includes(openId)) return toastCardResponse('error', '未授权账号，无法操作');
 
-  const state = loadState(), isKnownP2p = Boolean(chatId && (ctx.chatModeCache?.get(chatId) === 'p2p' || Object.values(state.lastP2pChatByOpenId || {}).includes(chatId)));
+  const state = loadStateReadonly(), isKnownP2p = Boolean(chatId && (ctx.chatModeCache?.get(chatId) === 'p2p' || Object.values(state.lastP2pChatByOpenId || {}).includes(chatId)));
   const hasCached = Boolean(openMessageId && cardThreadMap?.has(openMessageId)), embeddedRoot = String(value?.threadRootId || '').trim();
   let threadMeta = hasCached ? cardThreadMap.get(openMessageId) : null;
   if (!threadMeta && embeddedRoot && chatId) { threadMeta = { sessionKey: makeSessionKey(chatId, embeddedRoot), threadRootId: embeddedRoot, chatId }; recordCardThread(openMessageId, threadMeta); }
@@ -61,16 +62,16 @@ export async function handleCardAction(ctx, rawEvent) {
 
   const threadRootId = threadMeta?.threadRootId || embeddedRoot, targetChatId = threadMeta?.chatId || chatId || state.lastP2pChatByOpenId[openId] || '';
   const runKey = (threadMeta?.threadRootId ? threadMeta.sessionKey : '') || makeSessionKey(targetChatId, threadRootId) || targetChatId || openId;
-  let chatState = getOrCreateChatState(state, runKey, config);
+  let chatState = resolveChatStateSnapshot(state, runKey, config);
   if (enforceTempFullExpiry(state, chatState).expired) { runner?.releasePersistentSession?.(runKey); updateState((l) => { const t = getOrCreateChatState(l, runKey, config); enforceTempFullExpiry(l, t); t.persistentSession = false; chatState = { ...t }; }); }
   const cmd = String(value?.cmd || '').toLowerCase(), arg = value?.arg !== undefined ? String(value.arg) : '', inplace = Boolean(value?.inplace);
   if (cmd === 'skills_menu') try { refreshDisabledPluginsInBackground(config); } catch {}
   const isRunning = Boolean(runKey && activeRuns.has(runKey)), anyBusy = () => activeRuns.size > 0 || runner.totalQueuedCount() > 0;
   const sendToTarget = async (card) => { const id = await sendCardToTarget(client, { chatId: targetChatId, openId, card, replyToMessageId: threadRootId, replyInThread: Boolean(threadRootId) }); if (threadRootId && id) recordCardThread(id, { sessionKey: runKey, threadRootId, chatId: targetChatId }); return id; };
-  const renderPanel = () => buildControlPanelCard({ chatState, config, isRunning: Boolean(runKey && activeRuns.has(runKey)), uptimeText: formatUptime(Date.now() - startedAt), queueLength: runner.getQueueForChat(runKey).length, threadRootId, activeParallelCount: activeRuns.size, parkedSessionCount: runner?.listPersistentSessions?.().length || 0, maxConcurrentRuns: config.agy.maxConcurrentRuns || 4, panelActionUsage: state.panelActionUsage, quotaWarning: ctx.usageTracker?.getLowQuotaFooterWarning?.({ model: chatState.model || config?.agy?.defaultModel || '' }) || '' });
   const actionCtx = {
     ctx, client, startedAt, bootCodeHash, activeRuns, chatQueues, lastTaskByChat, runner, stopWsForRestart, recordCardThread,
-    config, state, chatState, openId, chatId, targetChatId, openMessageId, threadRootId, runKey, value, cmd, arg, inplace, isRunning, anyBusy, sendToTarget, renderPanel,
+    config, state, chatState, openId, chatId, targetChatId, openMessageId, threadRootId, runKey, value, cmd, arg, inplace, isRunning, anyBusy, sendToTarget,
+    renderPanel: () => buildControlPanelCard({ chatState: actionCtx.chatState, config: actionCtx.config, isRunning: Boolean(runKey && activeRuns.has(runKey)), uptimeText: formatUptime(Date.now() - startedAt), queueLength: runner.getQueueForChat(runKey).length, threadRootId, activeParallelCount: activeRuns.size, parkedSessionCount: runner?.listPersistentSessions?.().length || 0, maxConcurrentRuns: actionCtx.config.agy.maxConcurrentRuns || 4, panelActionUsage: state.panelActionUsage, quotaWarning: ctx.usageTracker?.getLowQuotaFooterWarning?.({ model: actionCtx.chatState.model || actionCtx.config?.agy?.defaultModel || '' }) || '' }),
     runWithinBudget: (pendingToast, workFn, budgetMs = 1800) => runWithinCallbackBudget({ client, openMessageId, inplace, threadRootId, sendToTarget, pendingToast, workFn, budgetMs: budgetMs <= 0 ? 0 : Math.min(Number(budgetMs) || 1800, Math.max(150, 1500 - (Date.now() - startedCallback))) }),
   };
 
@@ -86,11 +87,12 @@ export async function handleCardAction(ctx, rawEvent) {
 
 export async function handleBotMenuEvent(ctx, rawEvent) {
   const { client, startedAt, bootCodeHash, activeRuns, runner, stopWsForRestart } = ctx, payload = rawEvent?.operator ? rawEvent : rawEvent?.event || rawEvent;
-  const openId = payload?.operator?.operator_id?.open_id || '', eventKey = String(payload?.event_key || '').trim(), config = loadConfig(), allowed = config.security.allowedOpenIds || [];
+  let config = loadConfigReadonly();
+  const openId = payload?.operator?.operator_id?.open_id || '', eventKey = String(payload?.event_key || '').trim(), allowed = config.security.allowedOpenIds || [];
   if (!openId || !eventKey || !allowed.length || !allowed.includes(openId)) return;
 
-  let state = loadState(); const chatId = state.lastP2pChatByOpenId[openId] || '', stateKey = chatId || openId;
-  let chatState = getOrCreateChatState(state, stateKey, config);
+  let state = loadStateReadonly(); const chatId = state.lastP2pChatByOpenId[openId] || '', stateKey = chatId || openId;
+  let chatState = resolveChatStateSnapshot(state, stateKey, config);
   if (enforceTempFullExpiry(state, chatState).expired) { runner?.releasePersistentSession?.(stateKey); state = updateState((l) => { const t = getOrCreateChatState(l, stateKey, config); enforceTempFullExpiry(l, t); t.persistentSession = false; chatState = t; }); }
   const isRunning = Boolean(stateKey && activeRuns.has(stateKey)), anyBusy = () => activeRuns.size > 0 || runner.totalQueuedCount() > 0, key = eventKey.toLowerCase().replace(/^\/+/, '').replace(/^menu_/, '');
   const send = (card) => sendCardToTarget(client, { chatId, openId, card }), mut = (fn) => { state = updateState((l) => { const t = getOrCreateChatState(l, stateKey, config); fn(t); chatState = t; }); };
@@ -121,7 +123,7 @@ export async function handleBotMenuEvent(ctx, rawEvent) {
       const clip = await copyToSystemClipboardAsync(s.cliResumeCommand), snap = writeHandoffSnapshot(s);
       return send(buildHandoffCard({ session: s, clipboardResult: clip, copiedTarget: 'cli', snapshotPath: snap.latestPath }));
     },
-    guard: async () => { const next = !resolveRiskyApprovalEnabled(config); updateConfig((c) => { c.security.riskyCommandApproval = next ? 'on' : 'off'; }); config.security.riskyCommandApproval = next ? 'on' : 'off'; await sendPanel(); },
+    guard: async () => { const next = !resolveRiskyApprovalEnabled(config); config = updateConfig((c) => { c.security.riskyCommandApproval = next ? 'on' : 'off'; }); await sendPanel(); },
     tasks: async () => {
       const authUrl = config?.feishu?.appId ? buildOAuthAuthorizeUrl({ appId: config.feishu.appId, domain: config.feishu.domain }) : '';
       try { const r = await listFeishuTasks(config, { filter: 'open', pageSize: 20 }); await send(buildTasksCard({ items: r.items, filter: r.filter, authStatus: getUserAuthStatus(), authUrl })); }

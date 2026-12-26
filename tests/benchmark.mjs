@@ -18,6 +18,7 @@ const {
   loadConfigReadonly,
   loadState,
   loadStateReadonly,
+  saveState,
   updateState,
 } = await import('../scripts/lib/config.mjs');
 const { runPreflightCheck } = await import('../scripts/lib/self-ops.mjs');
@@ -28,8 +29,10 @@ const {
 } = await import('../scripts/lib/desktop-sessions.mjs');
 const { readTranscriptCommandTelemetry } = await import('../scripts/lib/command-boards.mjs');
 const { readDaemonLogs } = await import('../scripts/lib/daemon-ctl.mjs');
-const { searchDirsFuzzy } = await import('../scripts/lib/feishu-cards.mjs');
+const { sanitizeForFeishuMarkdown, searchDirsFuzzy, splitMarkdownChunks } = await import('../scripts/lib/feishu-cards.mjs');
 const { filterSensitiveGitDiff } = await import('../scripts/lib/security.mjs');
+const { collectFeishuSessions } = await import('../scripts/lib/bridge-helpers.mjs');
+const { classifyCommandRisk } = await import('../scripts/lib/command-risk.mjs');
 const { createApprovalRequest, tryWriteApprovalDecisionExclusive, waitForApprovalDecision } = await import('../scripts/lib/command-guard.mjs');
 const { createStreamingCardSession } = await import('../scripts/lib/cardkit-stream.mjs');
 
@@ -117,6 +120,13 @@ const searchBase = path.join(env.root, 'fakehome', 'Projects');
 for (let i = 0; i < 60; i += 1) {
   fs.mkdirSync(path.join(searchBase, `proj-${i}`, `sub-${i % 5}`), { recursive: true });
 }
+
+// 5. Setup 500-file diff directory (settled >50ms before bench 22 runs)
+const diff500Root = path.join(env.root, 'diff500');
+fs.mkdirSync(path.join(diff500Root, 'src'), { recursive: true });
+const fakeDiff500 = Array.from({ length: 500 }, (_, i) =>
+  `diff --git a/src/mod${i}.mjs b/src/mod${i}.mjs\n--- a/src/mod${i}.mjs\n+++ b/src/mod${i}.mjs\n@@ -1 +1 @@\n-old\n+new`,
+).join('\n');
 
 const results = [];
 
@@ -259,6 +269,79 @@ results.push(measureSync('config_state_readonly_loads', 200, () => {
   loadConfigReadonly();
   loadStateReadonly();
 }));
+
+// Bench 20-21: collectFeishuSessions on 200 chats x 10 recentConversations (mutable vs readonly)
+{
+  const chats = {};
+  const baseTs = Date.parse('2026-12-08T00:00:00.000Z');
+  for (let c = 0; c < 200; c += 1) {
+    const key = c === 0 ? 'oc_cur' : (c % 3 === 0 ? `oc_grp_${c}#om_t_${c}` : `oc_chat_${c}`);
+    chats[key] = {
+      conversationId: `conv-${c}-0`,
+      cwd: env.workDir,
+      lastActiveAt: baseTs + c * 1000,
+      recentConversations: Array.from({ length: 10 }, (_, j) => ({
+        id: `conv-${c}-${j}`,
+        summary: `Summary for chat ${c} item ${j}`,
+        updatedAt: new Date(baseTs + (c * 10 + j) * 1000).toISOString(),
+        cwd: env.workDir,
+      })),
+    };
+  }
+  const mutableState = { chats, lastP2pChatByOpenId: { ou_1: 'oc_chat_1' }, lastTopicChatId: 'oc_grp_3', panelActionUsage: {} };
+  saveState(mutableState);
+  const readonlyState = loadStateReadonly();
+  results.push(measureSync('collectFeishuSessions_200chats', 50, () => {
+    const list = collectFeishuSessions(mutableState, 'oc_cur', { scope: 'all', limit: 10 });
+    assert.equal(list.length, 10);
+  }));
+  results.push(measureSync('collectFeishuSessions_readonly_200chats', 50, () => {
+    const list = collectFeishuSessions(readonlyState, 'oc_cur', { scope: 'all', limit: 10 });
+    assert.equal(list.length, 10);
+  }));
+}
+
+// Bench 22: filterSensitiveGitDiff 500 files on real existing dir
+results.push(measureSync('filterSensitiveGitDiff_500files', 50, () => {
+  const res = filterSensitiveGitDiff(fakeDiff500, { cwd: diff500Root });
+  assert.equal(res.skippedFiles.length, 0);
+}));
+
+// Bench 23 & 25: splitMarkdownChunks & sanitizeForFeishuMarkdown on 50KB doc
+{
+  const mdPara = '这是一段用于测试 Markdown 分块性能的 realistic 段落，包含 `code` 与 [普通链接](https://example.com) 以及普通英文文本。\n```js\nfunction hello(x) { return x + 1; }\n```\n';
+  let md50kb = mdPara.repeat(Math.ceil(50000 / mdPara.length));
+  md50kb += '\n[a.mjs](file:///tmp/a.mjs) [b.mjs](file:///tmp/b.mjs) [c.mjs](file:///tmp/c.mjs) [d.mjs](file:///tmp/d.mjs) [e.mjs](file:///tmp/e.mjs)\n';
+  results.push(measureSync('splitMarkdownChunks_50kb', 50, () => {
+    const chunks = splitMarkdownChunks(md50kb, 7000, { maxUtf8Bytes: 22_000 });
+    assert.ok(chunks.length >= 3);
+  }));
+  results.push(measureSync('sanitizeForFeishuMarkdown_50kb', 200, () => {
+    const out = sanitizeForFeishuMarkdown(md50kb);
+    assert.ok(!out.includes('file://'));
+  }));
+}
+
+// Bench 24: classifyCommandRisk across 100 realistic safe shell commands
+{
+  const safeCmds = Array.from({ length: 100 }, (_, i) => [
+    'git status',
+    `git diff --stat src/file${i}.mjs`,
+    `npm test -- --grep suite${i}`,
+    'ls -la scripts/lib',
+    'node scripts/cli.mjs status',
+    'rg "function" scripts/',
+    'cat package.json',
+    `echo "hello world ${i}"`,
+    `mkdir -p dist/out${i}`,
+    'python3 -V',
+  ][i % 10]);
+  results.push(measureSync('classifyCommandRisk_safe_100', 200, () => {
+    for (let i = 0; i < safeCmds.length; i += 1) {
+      assert.equal(classifyCommandRisk(safeCmds[i]).risky, false);
+    }
+  }));
+}
 
 env.cleanup();
 console.log(JSON.stringify(results, null, 2));

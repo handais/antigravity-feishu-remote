@@ -134,6 +134,8 @@ export function getDaemonStatus() {
   return { manager: 'pid', installed: running, running, state: running ? 'running' : 'not running', pid, outLog, errLog };
 }
 
+const LOG_TAIL_SCRATCH = Buffer.allocUnsafe(8192);
+
 function sliceLastLines(text, limit) {
   let idx = text.length, found = 0;
   while (idx > 0 && found < limit) {
@@ -145,8 +147,30 @@ function sliceLastLines(text, limit) {
   return text.slice(idx + 1).trim();
 }
 
+function readLastLinesAdaptive(filePath, limit) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const { size } = fs.fstatSync(fd);
+    if (size <= 0) return '';
+    const chunk = Math.min(size, Math.max(4096, Math.min(LOG_TAIL_SCRATCH.length, limit * 128)));
+    const n = fs.readSync(fd, LOG_TAIL_SCRATCH, 0, chunk, size - chunk);
+    if (n <= 0) return '';
+    let idx = n, found = 0;
+    if (idx > 0 && LOG_TAIL_SCRATCH[idx - 1] === 0x0a) idx -= 1;
+    while (idx > 0 && found < limit) {
+      const nl = LOG_TAIL_SCRATCH.lastIndexOf(0x0a, idx - 1);
+      if (nl < 0) break;
+      found += 1;
+      idx = nl;
+    }
+    if (found >= limit) return LOG_TAIL_SCRATCH.toString('utf8', idx + 1, n).trim();
+    if (chunk === size) return LOG_TAIL_SCRATCH.toString('utf8', 0, n).trim();
+  } catch { return ''; } finally { if (fd !== null) try { fs.closeSync(fd); } catch {} }
+  try { return sliceLastLines(readFileTail(filePath, Math.max(16384, limit * 512)).text, limit); } catch { return ''; }
+}
+
 export function readDaemonLogs(lines = 50) {
   const { outLog, errLog } = getLogPaths(), limit = Math.max(1, Number(lines) || 50);
-  const tail = (p) => { try { return sliceLastLines(readFileTail(p, Math.max(16384, limit * 512)).text, limit); } catch { return ''; } };
-  return { outLog, errLog, out: tail(outLog), err: tail(errLog) };
+  return { outLog, errLog, out: readLastLinesAdaptive(outLog, limit), err: readLastLinesAdaptive(errLog, limit) };
 }

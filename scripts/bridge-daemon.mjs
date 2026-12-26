@@ -4,7 +4,7 @@ import { buildCard, consumePendingCommand, createFeishuClient, createStderrLogge
 import { extractFeishuDocLinks, readFeishuDoc } from './lib/feishu-docs.mjs';
 import { buildMultimodalPrompt, downloadMessageAttachments, extractInboundMessage, fetchQuotedMessageContext, formatAttachmentFailureHint, maintainRuntimeStorage } from './lib/media.mjs';
 import { computePluginCodeHash, consumePendingRestartNotice, createBackupSnapshot } from './lib/self-ops.mjs';
-import { installTimestampedConsole, maskIdentifier } from './lib/io-utils.mjs';
+import { installTimestampedConsole, maskIdentifier, setBounded } from './lib/io-utils.mjs';
 import { enforceTempFullExpiry, formatHelpMarkdown, getOrCreateChatState, makeSessionKey, parseSessionKey, replySimpleCard, sendCardToTarget, stripMentions, toastCardResponse } from './lib/bridge-helpers.mjs';
 import { createTaskRunner } from './lib/task-runner.mjs';
 import { createUsageTracker } from './lib/agy-usage.mjs';
@@ -22,8 +22,6 @@ const client = createFeishuClient(initialConfig, { quiet: false });
 const wsClient = new Lark.WSClient({ appId: initialConfig.feishu.appId, appSecret: initialConfig.feishu.appSecret, domain: resolveLarkDomain(initialConfig.feishu.domain), logger: createStderrLogger('lark-ws'), loggerLevel: Lark.LoggerLevel.warn });
 const seenMessageIds = new Set(), activeRuns = new Map(), chatQueues = new Map(), lastTaskByChat = new Map(), cardThreadMap = new Map(), chatModeCache = new Map();
 let cachedBotOpenId = '', botInfoFetchedAt = 0, autoBindInProgress = false, shuttingDown = false;
-
-const setBounded = (col, key, val, limit) => { if (col.size >= limit) col.delete(col.keys().next().value); col instanceof Set ? col.add(key) : col.set(key, val); };
 async function getBotOpenId() {
   if (cachedBotOpenId || Date.now() - botInfoFetchedAt < 60_000) return cachedBotOpenId;
   botInfoFetchedAt = Date.now();
@@ -60,7 +58,8 @@ async function handleIncomingMessage(rawEvent) {
   if (messageId && (seenMessageIds.has(messageId) || (setBounded(seenMessageIds, messageId, null, 2000), false))) return;
   if (Number(message.create_time || 0) > 0 && Date.now() - Number(message.create_time) > 300_000) return;
 
-  const config = loadConfig(), openId = sender.sender_id?.open_id || '', chatId = message.chat_id || '', chatType = message.chat_type || 'p2p';
+  let config = loadConfigReadonly();
+  const openId = sender.sender_id?.open_id || '', chatId = message.chat_id || '', chatType = message.chat_type || 'p2p';
   if (!openId || !chatId || !messageId) return;
 
   if (chatType === 'group') {
@@ -81,7 +80,7 @@ async function handleIncomingMessage(rawEvent) {
     autoBindInProgress = true; let boundNow = false;
     try {
       const upd = updateConfig((l) => { if (!(l.security?.allowedOpenIds || []).length && l.security?.autoBindFirstUser) { l.security.allowedOpenIds = [openId]; l.security.autoBindFirstUser = false; if (!l.notifications.defaultReceiveId) { l.notifications.defaultReceiveId = openId; l.notifications.defaultReceiveIdType = 'open_id'; } boundNow = true; } });
-      allowed = upd.security?.allowedOpenIds || []; config.security = upd.security; config.notifications = upd.notifications;
+      allowed = upd.security?.allowedOpenIds || []; config = upd;
     } finally { autoBindInProgress = false; }
     if (!boundNow) return void replySimpleCard(client, messageId, { title: '🔒 未授权访问', template: 'grey', markdown: `当前机器人已由其他用户绑定或已关闭自动绑定。\n你的 \`open_id\` 为：\`${openId}\`` });
     justBound = true; console.error(`[feishu-remote] Auto-bound first p2p user open_id=${maskIdentifier(openId)}`);

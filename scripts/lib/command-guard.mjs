@@ -1,15 +1,31 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureConfigDir, getApprovalsDir, getConfigDir } from './config.mjs';
-import { expandHomePath, pollForDecision, readJsonSafe, writeExclusiveJson, writePrivateJsonAtomic } from './io-utils.mjs';
+import { createFileDecisionStore, expandHomePath } from './io-utils.mjs';
 import { buildCard, sanitizeForFeishuMarkdown } from './card-primitives.mjs';
 import { classifyCommandRisk, extractApplyPatchPaths } from './command-risk.mjs';
 import { isSensitiveFilePath } from './security.mjs';
 
 export { classifyCommandRisk, extractApplyPatchPaths };
 
-const APPROVAL_ID_RE = /^apr-[a-z0-9-]+$/i;
+const approvalStore = createFileDecisionStore({
+  prefix: 'apr',
+  idRe: /^apr-[a-z0-9-]+$/i,
+  label: 'approval request',
+  getDir: getApprovalsDir,
+  ensureDir: ensureConfigDir,
+  swallowInvalidId: true,
+  isValidDecision: (p) => p?.decision === 'allow' || p?.decision === 'deny',
+  makeDecision: (cleanId, { decision, decidedBy = '', expired = false } = {}) => {
+    const norm = String(decision || '').trim().toLowerCase();
+    if (norm !== 'allow' && norm !== 'deny') throw new Error(`Invalid approval decision: ${decision}`);
+    return { id: cleanId, decision: norm, decidedBy: String(decidedBy || ''), expired: Boolean(expired), decidedAt: Date.now() };
+  },
+  formatDecision: (r) => ({ decided: !r.expired, timedOut: Boolean(r.expired), decision: r.decision, decidedBy: r.decidedBy || '' }),
+  makeExpiredOpts: () => ({ decision: 'deny', decidedBy: '', expired: true }),
+  makeExpiredOutcome: () => ({ decided: false, timedOut: true, decision: 'deny', decidedBy: '' }),
+  defaultTimeoutMs: 120_000,
+});
 
 export function classifyWritePathRisk(filePath, { baseCwd = '' } = {}) {
   const raw = String(filePath || '').trim();
@@ -23,64 +39,20 @@ export function classifyWritePathRisk(filePath, { baseCwd = '' } = {}) {
   return { risky: false, level: 'safe', rule: '', summary: '' };
 }
 
-const assertValidApprovalId = (id) => { const c = String(id || '').trim(); if (!APPROVAL_ID_RE.test(c)) throw new Error(`Invalid approval request id: ${id}`); return c; };
-export function getApprovalPaths(id) {
-  const cleanId = assertValidApprovalId(id), dir = getApprovalsDir();
-  return { reqPath: path.join(dir, `${cleanId}.req.json`), resPath: path.join(dir, `${cleanId}.res.json`) };
-}
-
+export const getApprovalPaths = (id) => approvalStore.getPaths(id);
 export function createApprovalRequest({ commandLine, cwd = '', risk, chatId = '', openId = '', sessionKey = '', threadRootId = '', timeoutSeconds = 120 }) {
-  const id = `apr-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-  const req = { id, commandLine: String(commandLine || ''), cwd: String(cwd || ''), risk: risk || classifyCommandRisk(commandLine), chatId: String(chatId || ''), openId: String(openId || ''), sessionKey: String(sessionKey || ''), threadRootId: String(threadRootId || ''), messageId: '', timeoutSeconds: Math.max(15, Math.min(160, Number(timeoutSeconds) || 120)), createdAt: Date.now() };
-  writePrivateJsonAtomic(getApprovalPaths(id).reqPath, req);
-  return req;
+  return approvalStore.writeRequest({
+    id: approvalStore.newId(), commandLine: String(commandLine || ''), cwd: String(cwd || ''), risk: risk || classifyCommandRisk(commandLine),
+    chatId: String(chatId || ''), openId: String(openId || ''), sessionKey: String(sessionKey || ''), threadRootId: String(threadRootId || ''),
+    messageId: '', timeoutSeconds: Math.max(15, Math.min(160, Number(timeoutSeconds) || 120)), createdAt: Date.now(),
+  });
 }
-
-export function readApprovalRequest(id) {
-  try { const p = readJsonSafe(getApprovalPaths(id).reqPath, null); return p && typeof p === 'object' ? p : null; } catch { return null; }
-}
-
-export function updateApprovalRequestMeta(id, patch = {}) {
-  const existing = readApprovalRequest(id);
-  if (!existing) return null;
-  const updated = { ...existing, ...patch };
-  writePrivateJsonAtomic(getApprovalPaths(id).reqPath, updated);
-  return updated;
-}
-
-function makeDecisionRecord(id, { decision, decidedBy = '', expired = false } = {}) {
-  const norm = String(decision || '').trim().toLowerCase();
-  if (norm !== 'allow' && norm !== 'deny') throw new Error(`Invalid approval decision: ${decision}`);
-  return { id: assertValidApprovalId(id), decision: norm, decidedBy: String(decidedBy || ''), expired: Boolean(expired), decidedAt: Date.now() };
-}
-
-export function writeApprovalDecision(id, opts) {
-  const rec = makeDecisionRecord(id, opts);
-  writePrivateJsonAtomic(getApprovalPaths(id).resPath, rec);
-  return rec;
-}
-
-export function tryWriteApprovalDecisionExclusive(id, opts) {
-  const rec = makeDecisionRecord(id, opts);
-  ensureConfigDir();
-  const res = writeExclusiveJson(getApprovalPaths(id).resPath, rec);
-  return res?.written ? { written: true, record: rec, existing: null } : { written: false, record: null, existing: readApprovalDecision(id) };
-}
-
-export function readApprovalDecision(id) {
-  try { const p = readJsonSafe(getApprovalPaths(id).resPath, null); return p && (p.decision === 'allow' || p.decision === 'deny') ? p : null; } catch { return null; }
-}
-
-export async function waitForApprovalDecision(id, { timeoutMs = 120_000, pollMs = 300 } = {}) {
-  const { resPath } = getApprovalPaths(id);
-  const fmt = (r) => ({ decided: !r.expired, timedOut: Boolean(r.expired), decision: r.decision, decidedBy: r.decidedBy || '' });
-  const readDirect = () => { const p = readJsonSafe(resPath, null); return p && (p.decision === 'allow' || p.decision === 'deny') ? fmt(p) : null; };
-  return pollForDecision(
-    path.dirname(resPath), path.basename(resPath), readDirect,
-    () => { const c = tryWriteApprovalDecisionExclusive(id, { decision: 'deny', decidedBy: '', expired: true }); return !c.written && c.existing ? fmt(c.existing) : { decided: false, timedOut: true, decision: 'deny', decidedBy: '' }; },
-    { timeoutMs: Math.max(50, Number(timeoutMs) || 120_000), pollMs: Math.max(30, Math.min(1000, Number(pollMs) || 300)) },
-  );
-}
+export const readApprovalRequest = (id) => approvalStore.readRequest(id);
+export const updateApprovalRequestMeta = (id, patch = {}) => approvalStore.updateRequestMeta(id, patch);
+export const writeApprovalDecision = (id, opts) => approvalStore.writeDecision(id, opts);
+export const tryWriteApprovalDecisionExclusive = (id, opts) => approvalStore.tryWriteDecisionExclusive(id, opts);
+export const readApprovalDecision = (id) => approvalStore.readDecision(id);
+export const waitForApprovalDecision = (id, opts) => approvalStore.waitForDecision(id, opts);
 
 export function cleanupStaleApprovals(maxAgeMs = 3600_000) {
   let removed = 0;

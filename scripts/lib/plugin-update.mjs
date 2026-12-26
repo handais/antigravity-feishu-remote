@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { getPluginRoot, loadConfigReadonly } from './config.mjs';
 import { fetchJsonWithOptionalProxy, readJsonSafe } from './io-utils.mjs';
-import { computePluginCodeHash, createBackupSnapshot, restoreBackupSnapshotAsync, runPreflightCheckAsync } from './self-ops.mjs';
+import { computePluginCodeHash, createBackupSnapshot, invalidatePreflightCache, restoreBackupSnapshotAsync, runPreflightCheckAsync } from './self-ops.mjs';
 
 const execFileAsync = promisify(execFile);
 export const DEFAULT_REPO_SLUG = 'handais/antigravity-feishu-remote';
@@ -15,6 +15,12 @@ export function parseGithubRepoSlug(rawUrl) {
   return s.match(/^git@github\.com:([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i)?.[1] || s.match(/^https?:\/\/(?:[^@\s]+@)?github\.com\/([^/\s#?]+\/[^/\s#?]+?)(?:\.git)?(?:[/?#].*)?$/i)?.[1] || '';
 }
 
+/**
+ * Formal precondition (F-CE18): Strict weak ordering (reflexive, antisymmetric, transitive)
+ * holds over valid semver strings matching `/^\s*v?\d+(?:\.\d+)*(?:[+-].*)?\s*$/i` with
+ * non-negative safe integers <= Number.MAX_SAFE_INTEGER. Mixed valid/invalid inputs return 0
+ * as a fail-safe no-update fallback.
+ */
 export function compareSemver(a, b) {
   const parse = (raw) => { const c = String(raw || '').trim().replace(/^v/i, '').split(/[+-]/)[0]; if (!c || !/^\d+(?:\.\d+)*$/.test(c)) return null; const p = c.split('.').map((n) => Number.parseInt(n, 10) || 0); return [p[0] || 0, p[1] || 0, p[2] || 0]; };
   const pa = parse(a), pb = parse(b); if (!pa || !pb) return 0;
@@ -93,6 +99,7 @@ export async function performSafePluginUpdateAsync({ pluginRoot = getPluginRoot(
   try { await execGit(root, ['merge', '--ff-only', check.upstreamRef], { timeoutMs: 15000, proxy }); } catch (e) { await rollback(false); return { ok: false, updated: false, rolledBack: true, snapshot: snapRes.snapshot, error: `fast-forward 合并失败（已回滚）：${String(e?.stderr || e?.message || e).trim().slice(0, 220)}`, check }; }
   let depsInstalled = false;
   if (hashDependencyManifests(root) !== depsHashBefore && !skipNpmInstall) { try { await runNpm(); depsInstalled = true; } catch (e) { await rollback(false); return { ok: false, updated: false, rolledBack: true, snapshot: snapRes.snapshot, error: `依赖安装失败，已自动回滚到升级前版本：${String(e?.stderr || e?.message || e).trim().slice(0, 220)}`, check }; } }
+  invalidatePreflightCache(root);
   const preflight = await runPreflightCheckAsync(root);
   if (!preflight.ok) { await rollback(depsInstalled); return { ok: false, updated: false, rolledBack: true, snapshot: snapRes.snapshot, preflight, error: '升级后预检未通过，已自动回滚到升级前版本', check }; }
   const afterMeta = readLocalPluginMeta(root), newCommit = await execGit(root, ['rev-parse', '--short', 'HEAD']).catch(() => check.remoteCommit);
