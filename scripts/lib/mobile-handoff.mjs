@@ -3,13 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ensureConfigDir, getHandoffsDir, loadStateReadonly } from './config.mjs';
-import { writePrivateFileAtomic } from './io-utils.mjs';
+import { isSafeCliConversationId as isSafeConvId, safeSliceUtf16, writePrivateFileAtomic } from './io-utils.mjs';
 import { extractLatestAssistantReply, extractTranscriptTurns, getDesktopSessionDetail, getDesktopSessionMeta, getDesktopSessionMetaMap, getGeminiRoot } from './desktop-sessions.mjs';
 import { buildCard, chunkButtons, sanitizeForFeishuMarkdown } from './feishu-cards.mjs';
 
-const isSafeConvId = (id) => { const s = String(id || '').trim(); return Boolean(s && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(s) && !s.includes('..')); };
 const CLIP_CMDS = () => (process.platform === 'darwin' ? [['pbcopy', []]] : process.platform === 'win32' ? [['clip', []]] : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]]);
 const CLIP_ERR = () => (process.platform === 'linux' ? 'No clipboard utility available (wl-copy/xclip/xsel)' : 'Clipboard copy failed');
+const writeTestClipboard = (tf, payload) => {
+  try { fs.mkdirSync(path.dirname(tf), { recursive: true }); fs.writeFileSync(tf, payload, { encoding: 'utf8', mode: 0o600 }); return { ok: true, method: 'test-file' }; }
+  catch (e) { return { ok: false, method: 'test-file', error: e?.message || String(e) }; }
+};
 
 export function buildCliResumeCommand(cwd, conversationId = '') {
   const dir = String(cwd || os.homedir()).trim() || os.homedir(), conv = String(conversationId || '').trim(), part = isSafeConvId(conv) ? ` --conversation ${conv}` : '';
@@ -18,7 +21,7 @@ export function buildCliResumeCommand(cwd, conversationId = '') {
 
 export function copyToSystemClipboard(text) {
   const payload = String(text ?? ''), tf = process.env.FEISHU_REMOTE_TEST_CLIPBOARD_FILE;
-  if (tf) { try { fs.mkdirSync(path.dirname(tf), { recursive: true }); fs.writeFileSync(tf, payload, { encoding: 'utf8', mode: 0o600 }); return { ok: true, method: 'test-file' }; } catch (e) { return { ok: false, method: 'test-file', error: e?.message || String(e) }; } }
+  if (tf) return writeTestClipboard(tf, payload);
   for (const [bin, args] of CLIP_CMDS()) try { execFileSync(bin, args, { input: payload, encoding: 'utf8', timeout: 2500, ...(process.platform === 'win32' ? { windowsHide: true } : {}), stdio: ['pipe', 'ignore', 'pipe'] }); return { ok: true, method: bin }; } catch {}
   return { ok: false, method: 'none', error: CLIP_ERR() };
 }
@@ -35,21 +38,21 @@ const runClipAsync = (bin, args, payload, timeoutMs = 2500) => new Promise((reso
 
 export async function copyToSystemClipboardAsync(text) {
   const payload = String(text ?? ''), tf = process.env.FEISHU_REMOTE_TEST_CLIPBOARD_FILE;
-  if (tf) { try { await fs.promises.mkdir(path.dirname(tf), { recursive: true }); await fs.promises.writeFile(tf, payload, { encoding: 'utf8', mode: 0o600 }); return { ok: true, method: 'test-file' }; } catch (e) { return { ok: false, method: 'test-file', error: e?.message || String(e) }; } }
+  if (tf) return writeTestClipboard(tf, payload);
   for (const [bin, args] of CLIP_CMDS()) { const r = await runClipAsync(bin, args, payload); if (r.ok) return r; }
   return { ok: false, method: 'none', error: CLIP_ERR() };
 }
 
 export function buildDesktopReturnPrompt({ conversationId = '', cwd = '', title = '', originDesktopSession = null, modifiedFiles = [], turns = [], lastAssistantReply = '', transcriptPath = '' } = {}) {
   const files = Array.isArray(modifiedFiles) ? modifiedFiles.filter(Boolean).slice(0, 10) : [];
-  const tLines = (Array.isArray(turns) ? turns.slice(-6) : []).map((t) => { const s = String(t.text || '').replace(/\s+/g, ' ').trim().slice(0, 400); return s ? `- ${t.role === 'user' ? '用户' : '助手'}：${s}` : ''; }).filter(Boolean);
+  const tLines = (Array.isArray(turns) ? turns.slice(-6) : []).map((t) => { const s = safeSliceUtf16(String(t.text || '').replace(/\s+/g, ' ').trim(), 0, 400); return s ? `- ${t.role === 'user' ? '用户' : '助手'}：${s}` : ''; }).filter(Boolean);
   const reply = String(lastAssistantReply || '').trim();
   return [
     '[手机飞书端进展回流]', `- 手机端 CLI 会话 ID：${conversationId || '未知'}`, cwd && `- 工作目录：${cwd}`, title && `- 会话摘要：${title}`,
     originDesktopSession?.id && `- 关联原桌面端会话：${originDesktopSession.title || '(无标题)'} (${originDesktopSession.id})`, transcriptPath && `- 手机端完整日志：${transcriptPath}`,
     ...(files.length ? ['', '手机端修改过的本地文件：', ...files.map((f) => `- ${f}`)] : []),
     ...(tLines.length ? ['', '最近对话摘录：', ...tLines] : []),
-    ...(reply ? ['', '手机端最新回复结论：', reply.length > 2000 ? `${reply.slice(0, 2000)}...\n(完整内容见上方手机端完整日志)` : reply] : []),
+    ...(reply ? ['', '手机端最新回复结论：', reply.length > 2000 ? `${safeSliceUtf16(reply, 0, 2000)}...\n(完整内容见上方手机端完整日志)` : reply] : []),
     '', '请结合以上手机端进展，先按需重新读取变更过的本地文件，再继续推进后续工作。',
   ].filter((x) => typeof x === 'string').join('\n');
 }

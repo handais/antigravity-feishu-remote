@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSafeCliConversationId } from './agy-runner.mjs';
@@ -6,15 +7,46 @@ import { resolveRiskyApprovalEnabled } from './config.mjs';
 import { getDbStamp, getGeminiRoot, getPooledDb, releasePooled } from './desktop-sessions.mjs';
 import { getActivePendingCommand } from './feishu-cards.mjs';
 import { buildSectionedCard, chunkButtons, sanitizeForFeishuMarkdown } from './card-primitives.mjs';
-import { readJsonSafe } from './io-utils.mjs';
+import { formatCompactDuration, readFileSliceSync, readJsonSafe, safeSliceUtf16, setBounded, truncateSafe } from './io-utils.mjs';
 
+export { formatCompactDuration };
 export const SCHEDULE_PRESET_TEMPLATES = { remind_5m: { label: '⏰ 5分钟后提醒', template: '5分钟后提醒我：' }, remind_30m: { label: '⏰ 30分钟后提醒', template: '30分钟后提醒我：' }, hourly_check: { label: '🔁 每小时巡检', template: '每小时巡检一次：' }, daily_9am: { label: '🌅 每日9点汇报', template: '每天早上9点定时执行：' } };
 export const BOARD_QUICK_PROMPTS = { swarm_status: '请汇总当前多 Agent / Swarm 团队成员的实时状态、各自进度和是否存在阻塞（只读汇总，不要修改代码）。', schedule_list: '请调用 manage_task(Action="list") 列出当前会话所有活跃的定时任务与 cron，并用简洁清单回报。', schedule_cancel_all: '请调用 manage_task(Action="list") 检查当前会话所有活跃的定时任务与 cron，并逐一取消（Action="kill"）后汇报结果。', plan_approve: '已确认以上计划，请按计划开始执行，完成后汇报改动与验证结果。' };
 
 const ASYNC_TOOLS = new Set(['swarm', 'invoke_subagent', 'send_message', 'schedule', 'run_workflow']);
-const telemetryCache = new Map(), childDbCache = new Map(), UNIFIED_TELEMETRY_CAP = 512 * 1024;
+const telemetryCache = new Map(), childDbCache = new Map(), UNIFIED_TELEMETRY_CAP = 512 * 1024, TEL_SAMPLE_BYTES = 64, TEL_SMALL_HASH_MAX = 256 * 1024;
+const TEL_VERIFY_SCRATCH = Buffer.allocUnsafe(64);
+let telSmallScratch = null;
+const telHashBuf = (buf) => (typeof crypto.hash === 'function' ? crypto.hash('sha1', buf, 'latin1') : crypto.createHash('sha1').update(buf).digest('latin1'));
+function telReadExact(fd, buf, offset, len) {
+  let tot = 0;
+  while (tot < len) { const n = fs.readSync(fd, buf, tot, len - tot, offset + tot); if (n <= 0) break; tot += n; }
+  return buf.subarray(0, tot);
+}
+function telHashRange(fd, offset, len) {
+  if (len <= 0) return '';
+  if (!telSmallScratch) telSmallScratch = Buffer.allocUnsafe(TEL_SMALL_HASH_MAX);
+  return telHashBuf(telReadExact(fd, telSmallScratch, offset, len));
+}
+function telAnchorOk(fd, offset, expected) {
+  if (!expected?.length) return true;
+  const sub = telReadExact(fd, TEL_VERIFY_SCRATCH, offset, expected.length);
+  return sub.length === expected.length && sub.equals(expected);
+}
+function verifyTelemetryPrefix(fd, cached) {
+  const span = Math.max(0, cached.offset - cached.headOffset);
+  if (span === 0) return true;
+  if (span <= TEL_SMALL_HASH_MAX) return Boolean(cached.prefixHash) && telHashRange(fd, cached.headOffset, span) === cached.prefixHash;
+  const a = cached.anchors;
+  if (!a || !a.tail?.length) return false;
+  return telAnchorOk(fd, cached.headOffset, a.head)
+    && telAnchorOk(fd, a.q1Off, a.q1)
+    && telAnchorOk(fd, a.midOff, a.mid)
+    && telAnchorOk(fd, a.q3Off, a.q3)
+    && telAnchorOk(fd, cached.offset - a.tail.length, a.tail);
+}
 const ipBtn = (label, cmd, extra = {}, type = 'default') => ({ label, type, value: { cmd, ...extra, inplace: true } }), NAV_BTNS = [ipBtn('🧩 命令菜单', 'skills_menu'), ipBtn('⬅️ 返回面板', 'panel')];
-const truncateText = (t, max = 280) => { const c = String(t || '').replace(/\s+/g, ' ').trim(); return !c ? '' : c.length > max ? `${c.slice(0, max - 1)}…` : c; };
+const truncateText = (t, max = 280) => { const c = String(t || '').replace(/\s+/g, ' ').trim(); return !c ? '' : truncateSafe(c, max); };
 const getBrainDir = (cid) => (isSafeCliConversationId(cid) ? path.join(getGeminiRoot(), 'antigravity-cli', 'brain', cid) : '');
 
 export function parseMaybeJson(val) { if (typeof val !== 'string') return val; const t = val.trim(); if (t && ('"{['.includes(t[0]) || t === 'true' || t === 'false' || t === 'null' || /^-?\d+(?:\.\d+)?$/.test(t))) { try { return JSON.parse(t); } catch {} } return val; }
@@ -139,12 +171,18 @@ function applyTranscriptLines(acc, lines) {
   if (planChanged) acc.planSummary = acc.latestPlanContent ? truncateText(acc.latestPlanContent, 320) : acc.latestPlanPrompt ? `最近规划请求：${truncateText(acc.latestPlanPrompt, 160)}` : '';
 }
 
-const finalizeTelemetry = (acc, mtimeMs, now) => ({
-  steps: acc.steps, swarmTitle: acc.swarmTitle, transcriptWorkers: acc.workerMap.size ? [...acc.workerMap.values()] : [],
-  schedules: acc.schedules.length ? acc.schedules.slice(-8).map(({ createdAtMs, ...s }) => ({ ...s, elapsed: !s.cronExpression && s.durationSeconds > 0 && createdAtMs > 0 ? now - createdAtMs >= s.durationSeconds * 1000 : false })) : [],
-  planSummary: acc.planSummary,
-  hasAsyncActivity: acc.hasAsyncActivity, lastEntryAtMs: acc.lastEntryAtMs || Math.round(mtimeMs || 0), lastToolName: acc.lastToolName, lastToolSummary: acc.lastToolSummary, lastStepIndex: acc.lastStepIndex, lastContextTokens: acc.lastContextTokens, lastModel: acc.lastModel || '', recentTools: acc.recentTools.length > 6 ? acc.recentTools.slice(-6) : [...acc.recentTools],
-});
+const finalizeTelemetry = (acc, mtimeMs, now) => {
+  const stepsLen = acc.steps.length, steps = stepsLen ? new Array(stepsLen) : [];
+  for (let i = 0; i < stepsLen; i += 1) steps[i] = { ...acc.steps[i] };
+  const rtLen = acc.recentTools.length, rtStart = rtLen > 6 ? rtLen - 6 : 0, recentTools = rtLen ? new Array(rtLen - rtStart) : [];
+  for (let i = rtStart; i < rtLen; i += 1) recentTools[i - rtStart] = { ...acc.recentTools[i] };
+  return {
+    steps, swarmTitle: acc.swarmTitle, transcriptWorkers: acc.workerMap.size ? [...acc.workerMap.values()].map((w) => ({ ...w })) : [],
+    schedules: acc.schedules.length ? acc.schedules.slice(-8).map(({ createdAtMs, ...s }) => ({ ...s, elapsed: !s.cronExpression && s.durationSeconds > 0 && createdAtMs > 0 ? now - createdAtMs >= s.durationSeconds * 1000 : false })) : [],
+    planSummary: acc.planSummary,
+    hasAsyncActivity: acc.hasAsyncActivity, lastEntryAtMs: acc.lastEntryAtMs || Math.round(mtimeMs || 0), lastToolName: acc.lastToolName, lastToolSummary: acc.lastToolSummary, lastStepIndex: acc.lastStepIndex, lastContextTokens: acc.lastContextTokens, lastModel: acc.lastModel || '', recentTools,
+  };
+};
 
 function consumeBuf(acc, buf, baseOffset) {
   if (!buf?.length) return baseOffset;
@@ -154,25 +192,61 @@ function consumeBuf(acc, buf, baseOffset) {
   if (rem.length) { const t = rem.toString('utf8').trim(); if (!t) offset = baseOffset + buf.length; else try { const p = JSON.parse(t); if (p && typeof p === 'object') { applyTranscriptLines(acc, [t]); offset = baseOffset + buf.length; } } catch {} }
   return offset;
 }
-const readRangeSync = (fp, start, len) => { const fd = fs.openSync(fp, 'r'), buf = Buffer.allocUnsafe(len); let tot = 0; try { while (tot < len) { const n = fs.readSync(fd, buf, tot, len - tot, start + tot); if (n <= 0) break; tot += n; } } finally { try { fs.closeSync(fd); } catch {} } return buf.subarray(0, tot); };
 
 export function readTranscriptCommandTelemetry(conversationId, { maxTailBytes = 1024 * 1024, now = Date.now() } = {}) {
   const empty = { steps: [], swarmTitle: '', transcriptWorkers: [], schedules: [], planSummary: '', hasAsyncActivity: false, lastEntryAtMs: 0, lastToolName: '', lastToolSummary: '', lastStepIndex: 0, lastContextTokens: 0, lastModel: '', recentTools: [] };
   const brainDir = getBrainDir(conversationId); if (!brainDir) return empty;
   const tp = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
-  let stat = null; try { stat = fs.statSync(tp, { bigint: true, throwIfNoEntry: false }); } catch { return empty; }
+  let stat = null; try { stat = fs.statSync(tp, { throwIfNoEntry: false }); } catch { return empty; }
   if (!stat) return empty;
-  const mtimeMs = Number(stat.mtimeMs), size = Number(stat.size), cap = Math.max(UNIFIED_TELEMETRY_CAP, Number(maxTailBytes) || UNIFIED_TELEMETRY_CAP);
+  const mtimeMs = stat.mtimeMs, ctimeMs = stat.ctimeMs, size = stat.size, cap = Math.max(UNIFIED_TELEMETRY_CAP, Number(maxTailBytes) || UNIFIED_TELEMETRY_CAP);
+  const nowMs = Date.now();
   const cached = telemetryCache.get(tp), canReuse = Boolean(cached && cached.ino === stat.ino && (cached.cap >= cap || size <= cached.cap));
-  if (canReuse && cached.size === size && cached.mtimeNs === stat.mtimeNs) return finalizeTelemetry(cached.acc, mtimeMs, now);
+  if (canReuse && cached.size === size && cached.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs && (nowMs - ctimeMs > 50 || size === 0)) {
+    return finalizeTelemetry(cached.acc, mtimeMs, now);
+  }
+  let fd = null;
   try {
-    let acc, nextOffset = size, effCap = cap;
-    if (canReuse && size >= cached.offset && size - cached.offset <= 512 * 1024) { acc = cached.acc; effCap = Math.max(cached.cap || 0, cap); nextOffset = size === cached.offset ? cached.offset : consumeBuf(acc, readRangeSync(tp, cached.offset, size - cached.offset), cached.offset); }
-    else { acc = createEmptyAcc(); if (size > 0) { const ts = Math.max(0, size - cap), rb = readRangeSync(tp, ts, size - ts); let bo = ts, sb = rb; if (ts > 0) { const nl = sb.indexOf(0x0a); if (nl >= 0) { bo += nl + 1; sb = sb.subarray(nl + 1); } else { bo += sb.length; sb = Buffer.alloc(0); } } nextOffset = consumeBuf(acc, sb, bo); } else nextOffset = 0; }
-    if (telemetryCache.size > 64) telemetryCache.delete(telemetryCache.keys().next().value);
-    telemetryCache.set(tp, { ino: stat.ino, size, offset: nextOffset, mtimeNs: stat.mtimeNs, cap: effCap, acc });
+    fd = fs.openSync(tp, 'r');
+    if (canReuse && cached.size === size && cached.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs && verifyTelemetryPrefix(fd, cached)) {
+      return finalizeTelemetry(cached.acc, mtimeMs, now);
+    }
+    let acc, nextOffset = size, effCap = cap, headOffset = 0, usedIncremental = false;
+    if (canReuse && size > cached.size && size >= cached.offset && size - cached.offset <= 512 * 1024 && verifyTelemetryPrefix(fd, cached)) {
+      usedIncremental = true;
+      acc = cached.acc;
+      effCap = Math.max(cached.cap || 0, cap);
+      headOffset = cached.headOffset;
+      nextOffset = size === cached.offset ? cached.offset : consumeBuf(acc, readFileSliceSync(fd, cached.offset, size - cached.offset), cached.offset);
+    }
+    if (!usedIncremental) {
+      acc = createEmptyAcc();
+      if (size > 0) {
+        const ts = Math.max(0, size - cap), rb = readFileSliceSync(fd, ts, size - ts);
+        let bo = ts, sb = rb;
+        if (ts > 0) { const nl = sb.indexOf(0x0a); if (nl >= 0) { bo += nl + 1; sb = sb.subarray(nl + 1); } else { bo += sb.length; sb = Buffer.alloc(0); } }
+        headOffset = bo;
+        nextOffset = consumeBuf(acc, sb, bo);
+      } else { headOffset = 0; nextOffset = 0; }
+    }
+    const span = Math.max(0, nextOffset - headOffset);
+    let prefixHash = '', anchors = null;
+    if (span > 0 && span <= TEL_SMALL_HASH_MAX) {
+      prefixHash = telHashRange(fd, headOffset, span);
+    } else if (span > TEL_SMALL_HASH_MAX) {
+      const q1Off = headOffset + (span >> 2), midOff = headOffset + (span >> 1), q3Off = headOffset + ((span * 3) >> 2);
+      const tailLen = Math.min(TEL_SAMPLE_BYTES, span);
+      anchors = {
+        head: readFileSliceSync(fd, headOffset, Math.min(TEL_SAMPLE_BYTES, span)),
+        q1Off, q1: readFileSliceSync(fd, q1Off, Math.min(TEL_SAMPLE_BYTES, nextOffset - q1Off)),
+        midOff, mid: readFileSliceSync(fd, midOff, Math.min(TEL_SAMPLE_BYTES, nextOffset - midOff)),
+        q3Off, q3: readFileSliceSync(fd, q3Off, Math.min(TEL_SAMPLE_BYTES, nextOffset - q3Off)),
+        tail: readFileSliceSync(fd, nextOffset - tailLen, tailLen),
+      };
+    }
+    setBounded(telemetryCache, tp, { ino: stat.ino, size, offset: nextOffset, mtimeMs, ctimeMs, cap: effCap, headOffset, prefixHash, anchors, acc }, 64);
     return finalizeTelemetry(acc, mtimeMs, now);
-  } catch { return empty; }
+  } catch { return empty; } finally { if (fd !== null) try { fs.closeSync(fd); } catch {} }
 }
 
 export const hasAsyncSessionActivity = (cid) => isSafeCliConversationId(cid) && (hasRunningChildSubagents(cid) || readTranscriptCommandTelemetry(cid, { maxTailBytes: UNIFIED_TELEMETRY_CAP }).schedules.some((s) => !s.cancelled && !s.elapsed));
@@ -186,7 +260,6 @@ export function pickActivePendingSchedule(schedules, now = Date.now()) {
   return null;
 }
 export const getActivePendingSchedule = (cid, { now = Date.now() } = {}) => isSafeCliConversationId(cid) ? pickActivePendingSchedule(readTranscriptCommandTelemetry(cid, { maxTailBytes: UNIFIED_TELEMETRY_CAP, now }).schedules, now) : null;
-export const formatCompactDuration = (seconds) => { const sec = Math.max(0, Math.floor(Number(seconds) || 0)), m = Math.floor(sec / 60); return sec < 60 ? `${sec}s` : m < 60 ? (sec % 60 ? `${m}m ${sec % 60}s` : `${m}m`) : `${Math.floor(m / 60)}h ${m % 60}m`; };
 
 export function collectRunningTasksSnapshot({ activeRuns = null, sessionPool = null, state = null, now = Date.now() } = {}) {
   const poolByKey = new Map((sessionPool?.listSessions?.() || []).filter((i) => i?.runKey).map((i) => [i.runKey, i])), items = [];
@@ -198,7 +271,7 @@ export function collectRunningTasksSnapshot({ activeRuns = null, sessionPool = n
     const isActiveRun = Boolean(run), isAborting = Boolean(run?.controller?.signal?.aborted), isAsyncActive = Boolean(pool?.asyncActive), startedAt = Number(run?.startedAt || pool?.startedAt || now) || now;
     const lastActivityAt = Math.max(Number(run?.lastEventAt || 0), Number(pool?.lastActiveAt || 0), Number(tel.lastEntryAtMs || 0), startedAt), silentSec = Math.max(0, Math.floor((now - lastActivityAt) / 1000));
     const tHint = tel.lastToolName ? `🔧 ${tel.lastToolName}${tel.lastToolSummary ? ` · ${tel.lastToolSummary}` : ''}` : '', activityHint = String(tel.lastEntryAtMs > Number(run?.lastEventAt || 0) + 2000 && tel.lastToolName ? tHint : (run?.lastActivityLabel || tHint)).trim();
-    const steps = tel.steps || [], inProg = steps.find((s) => s.status === 'in_progress'), stepSummary = steps.length ? `${steps.filter((s) => s.status === 'done').length}/${steps.length}${inProg ? ` · ${inProg.title.slice(0, 36)}` : ''}` : '';
+    const steps = tel.steps || [], inProg = steps.find((s) => s.status === 'in_progress'), stepSummary = steps.length ? `${steps.filter((s) => s.status === 'done').length}/${steps.length}${inProg ? ` · ${safeSliceUtf16(inProg.title, 0, 36)}` : ''}` : '';
     let statusLabel = '', suspectedStuck = false;
     if (isAborting) statusLabel = '🛑 正在中止...';
     else if (!isActiveRun && !isAsyncActive && pendingSchedule) statusLabel = pendingSchedule.kind === 'timer' && pendingSchedule.remainingSeconds > 0 ? `⏰ 等待定时器（约 ${formatCompactDuration(pendingSchedule.remainingSeconds)} 后继续）` : `⏰ 定时任务保活中${pendingSchedule.cronExpression ? `（${pendingSchedule.cronExpression}）` : ''}`;

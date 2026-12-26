@@ -2,22 +2,31 @@ import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import path from 'node:path';
 import { detectAgyBin } from './config.mjs';
+import { isSafeCliConversationId, safeSliceUtf16 } from './io-utils.mjs';
 
+export { isSafeCliConversationId };
 export const VALID_MODES = ['accept-edits', 'plan', 'auto', 'full', 'default'];
 export const VALID_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-const SAFE_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}$/, SAFE_CONV_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/, SAFE_COMPACT_RE = /^\/compact(?:\s+[^&|<>^%\r\n"'`]+)?$/i;
+const SAFE_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}$/, SAFE_COMPACT_RE = /^\/compact(?:\s+[^&|<>^%\r\n"'`]+)?$/i;
 const TOOL_ERR_STATES = new Set(['ERROR', 'FAILED', 'DENIED', 'CANCELLED', 'CANCELED']);
 const WIN_KEYS = ['USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'ProgramFiles', 'ProgramFiles(x86)'];
 const SAFE_ENV_KEYS = ['SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_CONFIG_HOME', 'LC_ALL', 'LC_CTYPE'];
 const MODELS_TTL = 10 * 60_000, MODELS_STALE_TTL = 24 * 60 * 60_000, modelsCache = new Map(), modelsInFlight = new Map();
 
 export const isValidModelName = (m) => { const c = String(m || '').trim(); return Boolean(c && SAFE_MODEL_RE.test(c)); };
-export const isSafeCliConversationId = (id) => { const c = String(id || '').trim(); return Boolean(c && !c.includes('..') && SAFE_CONV_RE.test(c)); };
 export const isSlashCommandPrintPrompt = (p = '') => { const c = String(p || '').trim(); return Boolean(c && c.length <= 4000 && SAFE_COMPACT_RE.test(c.replace(/^\[agy\]\s*/i, ''))); };
 export const buildAgyStreamInputLine = (prompt) => `${JSON.stringify({ event: 'user', message: { content: String(prompt ?? '') } })}\n`;
 export const isChildAlive = (c) => Boolean(c && c.exitCode === null && c.signalCode === null && !c.killed);
 export const normalizeAddDirs = (dirs) => { if (!Array.isArray(dirs)) return []; const out = [], seen = new Set(); for (const r of dirs) { const t = String(r || '').trim(); if (t && !seen.has(t)) { seen.add(t); out.push(t); if (out.length >= 8) break; } } return out; };
-export const serializeSettingsArg = (s) => !s ? '' : typeof s === 'string' ? s.trim() : (typeof s === 'object' && !Array.isArray(s) && Object.keys(s).length ? JSON.stringify(s) : '');
+export function serializeSettingsArg(s) {
+  if (!s) return '';
+  if (typeof s === 'string') return s.trim();
+  if (typeof s !== 'object' || Array.isArray(s)) return '';
+  try {
+    const json = Object.keys(s).length ? JSON.stringify(s) : '';
+    return typeof json === 'string' ? json : '';
+  } catch { return ''; }
+}
 
 export function buildAgyArgs({ prompt = '', useStdin = false, conversationId = '', mode = 'auto', model = '', effort = '', addDirs = [], settings = null, timeoutSeconds = 3600 }) {
   const args = useStdin ? ['--input-format', 'stream-json', '--output-format', 'stream-json'] : ['-p', prompt, '--output-format', 'stream-json'];
@@ -32,7 +41,7 @@ export function buildAgyArgs({ prompt = '', useStdin = false, conversationId = '
   return args;
 }
 
-const cleanSum = (v, n = 80) => String(v || '').replace(/\s+/g, ' ').replace(/`/g, "'").trim().slice(0, n);
+const cleanSum = (v, n = 80) => safeSliceUtf16(String(v || '').replace(/\s+/g, ' ').replace(/`/g, "'").trim(), 0, n);
 const NOISY_PARAM_KEYS = new Set(['WaitMsBeforeAsync', 'observe', 'observe_diff', 'Overwrite', 'Append', 'BypassSandbox', 'IsDaemon', 'format', 'action_speed', 'stop_on_error', 'interactive_only', 'max_depth', 'max_nodes', 'StartLine', 'EndLine', 'ByteOffset', 'DurationSeconds', 'TimerCondition', 'ExactTiming', 'MaxIterations', 'NotificationTimeoutSeconds']);
 const parseMaybeObj = (v) => { if (v && typeof v === 'object') return v; if (typeof v === 'string' && v.trim().startsWith('{')) { try { const p = JSON.parse(v); return p && typeof p === 'object' ? p : null; } catch {} } return null; };
 export function summarizeToolParameters(toolName, params = {}, fallbackTitle = '') {

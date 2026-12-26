@@ -5,7 +5,7 @@ import path from 'node:path';
 import { prepareSpawnTarget } from './agy-runner.mjs';
 import { detectAgyBin, getPluginRoot, resolveRiskyApprovalEnabled, resolveStopNotifyMode } from './config.mjs';
 import { DEFAULT_CRITICAL_QUOTA_THRESHOLD, DEFAULT_LOW_QUOTA_THRESHOLD, formatQuotaBar, formatResetCountdown, resolveUsageGroupForModel } from './agy-usage.mjs';
-import { readJsonSafe, safeSliceUtf16, truncateSafe } from './io-utils.mjs';
+import { formatCompactDuration, formatRelativeTime, formatTimeoutLabel, isValidTimeoutValue, readJsonSafe, resolveEffectiveTimeoutSeconds, safeSliceUtf16, truncateSafe } from './io-utils.mjs';
 import { buildButtonRowElement, buildCard, buildSectionedCard, chunkButtons, sanitizeForFeishuMarkdown, stampCardThreadRoot } from './card-primitives.mjs';
 
 export { buildButtonRowElement, buildCard, buildSectionedCard, chunkButtons, sanitizeForFeishuMarkdown, stampCardThreadRoot };
@@ -19,7 +19,7 @@ const SKIP_SEARCH_DIRS = new Set(['node_modules', 'Library', 'Applications']);
 const btn = (label, value, type = 'default') => ({ label, type, value });
 const ipBtn = (label, cmd, extra = {}, type = 'default') => btn(label, { cmd, ...extra, inplace: true }, type);
 const pad2 = (n) => String(n).padStart(2, '0');
-const cleanMd = (s, max = 0) => { const c = sanitizeForFeishuMarkdown(String(s || '').replace(/\s+/g, ' ').trim()); return max ? c.slice(0, max) : c; };
+const cleanMd = (s, max = 0) => { const c = sanitizeForFeishuMarkdown(String(s || '').replace(/\s+/g, ' ').trim()); return max ? safeSliceUtf16(c, 0, max) : c; };
 const pagerBtns = (cmd, p, total) => total <= 1 ? [] : [...(p > 0 ? [ipBtn(`◀️ 上一页 (${p}/${total})`, cmd, { [cmd === 'dirs' ? 'page' : 'skillPage']: p - 1 })] : []), ...(p < total - 1 ? [ipBtn(`▶️ 下一页 (${p + 2}/${total})`, cmd, { [cmd === 'dirs' ? 'page' : 'skillPage']: p + 1 }, 'primary')] : [])];
 const PANEL_CATALOG = {
   new: ipBtn('🆕 新对话', 'new'), sessions: ipBtn('🗂️ 最近会话', 'sessions'), desktop_list: ipBtn('💻 电脑对话', 'desktop_list', { filter: 'all' }),
@@ -47,37 +47,452 @@ export function refreshDisabledPluginsInBackground(config = null) {
   } catch { disabledPluginsState.inFlight = false; }
 }
 
-const updateFenceState = (line, active) => {
-  let i = 0; const len = line.length;
-  while (i < len && (line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9)) i += 1;
-  if (i >= len) return active;
-  const ch = line.charCodeAt(i);
+function updateFenceStateRange(s, start, end, active) {
+  let i = start;
+  while (i < end && (s.charCodeAt(i) === 32 || s.charCodeAt(i) === 9)) i += 1;
+  if (i >= end) return active;
+  const ch = s.charCodeAt(i);
   if (ch !== 96 && ch !== 126) return active;
-  const m = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
-  return !m ? active : !active ? { char: m[1][0], len: m[1].length, header: line.trimEnd() } : (active.char === m[1][0] && m[1].length >= active.len && !m[2].trim() ? null : active);
-};
+  let j = i;
+  while (j < end && s.charCodeAt(j) === ch) j += 1;
+  const flen = j - i;
+  if (flen < 3) return active;
+  const fChar = ch === 96 ? '`' : '~';
+  if (!active) {
+    let hdrEnd = end;
+    while (hdrEnd > start && (s.charCodeAt(hdrEnd - 1) === 32 || s.charCodeAt(hdrEnd - 1) === 9 || s.charCodeAt(hdrEnd - 1) === 13)) hdrEnd -= 1;
+    return { char: fChar, len: flen, fenceStart: i, fenceEnd: j, hdrStart: start, hdrEnd };
+  }
+  if (active.char === fChar && flen >= active.len) {
+    let k = j;
+    while (k < end && (s.charCodeAt(k) === 32 || s.charCodeAt(k) === 9 || s.charCodeAt(k) === 13)) k += 1;
+    if (k >= end) return null;
+  }
+  return active;
+}
+
 function takePrefixWithinBudget(str, maxChars, maxBytes) {
   let end = Math.min(str.length, Math.max(1, maxChars));
-  while (end > 1) { const cb = Buffer.byteLength(str.slice(0, end), 'utf8'); if (cb <= maxBytes) break; end = Math.max(1, Math.min(end - 1, Math.floor(end * (maxBytes / cb) * 0.95))); }
-  if (end < str.length && end > 1 && str.charCodeAt(end - 1) >= 0xd800 && str.charCodeAt(end - 1) <= 0xdbff) end -= 1;
-  return { head: str.slice(0, end), rest: str.slice(end) };
+  if (end * 3 > maxBytes || end > maxBytes) {
+    let cb = Buffer.byteLength(str.slice(0, end), 'utf8');
+    while (end > 1 && cb > maxBytes) {
+      end = Math.max(1, Math.min(end - 1, Math.floor(end * (maxBytes / cb) * 0.95)));
+      cb = Buffer.byteLength(str.slice(0, end), 'utf8');
+    }
+  }
+  if (end < str.length && end > 0 && str.charCodeAt(end - 1) >= 0xd800 && str.charCodeAt(end - 1) <= 0xdbff) {
+    end = end > 1 ? end - 1 : Math.min(str.length, 2);
+  }
+  const head = str.slice(0, end);
+  return { head, rest: str.slice(end), headBytes: Buffer.byteLength(head, 'utf8') };
+}
+
+function splitMarkdownChunksFast(norm, charLim, byteLim) {
+  if (charLim * 3 > byteLim) return null;
+  const totalLen = norm.length;
+  let btPos = norm.indexOf('```', 0);
+  let tlPos = norm.indexOf('~~~', 0);
+
+  // Pure markdown without any code fences: jump directly to newline boundaries.
+  if (btPos < 0 && tlPos < 0) {
+    const chunks = [];
+    for (let pos = 0; pos < totalLen;) {
+      if (totalLen - pos <= charLim) {
+        const j = norm.slice(pos).trimEnd();
+        if (j) chunks.push(j);
+        break;
+      }
+      const splitAt = norm.lastIndexOf('\n', pos + charLim);
+      if (splitAt <= pos) return null;
+      const j = norm.slice(pos, splitAt).trimEnd();
+      if (j) chunks.push(j);
+      pos = splitAt + 1;
+    }
+    return chunks.length ? chunks : [''];
+  }
+
+  // Fence-aware chunk-jump path (valid when charLim * 3 <= byteLim, so length <= charLim guarantees utf8Bytes <= byteLim).
+  if (charLim < 24) return null;
+  const maxHdrC = Math.min(Math.floor(charLim * 0.45), charLim - 10);
+  const chunks = [];
+  let activeCh = 0, activeLen = 0, activeHdrStart = 0, activeHdrEnd = 0;
+  let prefixHdr = '';
+
+  const advanceFencesTo = (limitEnd) => {
+    while (true) {
+      let fPos = -1, ch = 0;
+      if (btPos >= 0 && btPos < limitEnd && (tlPos < 0 || btPos < tlPos)) { fPos = btPos; ch = 96; }
+      else if (tlPos >= 0 && tlPos < limitEnd) { fPos = tlPos; ch = 126; }
+      else return true;
+      const prevNl = fPos > 0 ? norm.lastIndexOf('\n', fPos - 1) : -1;
+      const ls = prevNl + 1;
+      let isLineStart = true;
+      for (let i = ls; i < fPos; i += 1) {
+        const c = norm.charCodeAt(i);
+        if (c !== 32 && c !== 9) { isLineStart = false; break; }
+      }
+      if (!isLineStart) {
+        if (ch === 96) btPos = norm.indexOf('```', fPos + 3);
+        else tlPos = norm.indexOf('~~~', fPos + 3);
+        continue;
+      }
+      const nl = norm.indexOf('\n', fPos);
+      const le = nl >= 0 ? nl : totalLen;
+      let j = fPos;
+      while (j < le && norm.charCodeAt(j) === ch) j += 1;
+      const flen = j - fPos;
+      if (activeCh === 0) {
+        if (flen > 6 || flen * 2 + 4 > charLim) return false;
+        let he = le;
+        while (he > ls && (norm.charCodeAt(he - 1) === 32 || norm.charCodeAt(he - 1) === 9 || norm.charCodeAt(he - 1) === 13)) he -= 1;
+        if (he - ls > maxHdrC) return false;
+        activeCh = ch; activeLen = flen; activeHdrStart = ls; activeHdrEnd = he;
+      } else if (activeCh === ch && flen >= activeLen) {
+        let k = j;
+        while (k < le && (norm.charCodeAt(k) === 32 || norm.charCodeAt(k) === 9 || norm.charCodeAt(k) === 13)) k += 1;
+        if (k >= le) {
+          if (le - ls !== activeLen || ls !== fPos) return false;
+          activeCh = 0; activeLen = 0;
+        }
+      }
+      if (btPos >= 0 && btPos < le) btPos = norm.indexOf('```', le);
+      if (tlPos >= 0 && tlPos < le) tlPos = norm.indexOf('~~~', le);
+    }
+  };
+
+  for (let pos = 0; pos < totalLen;) {
+    const prefixLen = prefixHdr ? prefixHdr.length + 1 : 0;
+    const maxBody = charLim - prefixLen - 7;
+    if (maxBody < 16) return null;
+    if (totalLen - pos <= maxBody) {
+      if (!advanceFencesTo(totalLen)) return null;
+      const body = norm.slice(pos);
+      let j = prefixHdr ? `${prefixHdr}\n${body}` : body;
+      if (activeCh) j = `${j}\n${(activeCh === 96 ? '`' : '~').repeat(activeLen)}`;
+      j = j.trimEnd();
+      if (j) chunks.push(j);
+      break;
+    }
+    const splitAt = norm.lastIndexOf('\n', pos + maxBody);
+    if (splitAt <= pos) return null;
+    if (!advanceFencesTo(splitAt)) return null;
+    if (activeCh && activeHdrStart === pos && activeHdrEnd === splitAt) return null;
+    const body = norm.slice(pos, splitAt);
+    let j = prefixHdr ? `${prefixHdr}\n${body}` : body;
+    if (activeCh) j = `${j}\n${(activeCh === 96 ? '`' : '~').repeat(activeLen)}`;
+    j = j.trimEnd();
+    if (j) chunks.push(j);
+    prefixHdr = activeCh ? norm.slice(activeHdrStart, activeHdrEnd) : '';
+    pos = splitAt + 1;
+  }
+  return chunks.length ? chunks : [''];
 }
 
 export function splitMarkdownChunks(text, maxLen = 7000, { maxUtf8Bytes = 22_000 } = {}) {
-  const norm = String(text || '').trim(); if (!norm) return [''];
-  const byteLim = Math.max(800, Number(maxUtf8Bytes) || 22_000);
-  if (norm.length <= maxLen && Buffer.byteLength(norm, 'utf8') <= byteLim) return [norm];
-  const chunks = []; let cur = [], cLen = 0, cBytes = 0, active = null, fHdr = '', fBytes = 0;
-  const setActive = (f) => { active = f; if (!f) { fHdr = ''; fBytes = 0; return; } const hb = Buffer.byteLength(f.header, 'utf8'); fHdr = hb <= Math.floor(byteLim * 0.45) && f.header.length <= Math.floor(maxLen * 0.45) ? f.header : f.char.repeat(f.len); fBytes = fHdr === f.header ? hb : f.len; };
-  const flush = () => { if (!cur.length) return; if (active) cur.push(active.char.repeat(active.len)); const j = cur.join('\n').trimEnd(); if (j) chunks.push(j); cur = fHdr ? [fHdr] : []; cLen = fHdr ? fHdr.length + 1 : 0; cBytes = fHdr ? fBytes + 1 : 0; };
-  for (let line of norm.split('\n')) {
-    const sC = Math.max(40, maxLen - 40 - (active ? fHdr.length + active.len + 4 : 0)), sB = Math.max(120, byteLim - 48 - (active ? fBytes + active.len + 8 : 0));
-    while (line.length > sC || (line.length * 3 > sB && Buffer.byteLength(line, 'utf8') > sB)) { if (cur.length > (active ? 1 : 0)) flush(); const { head, rest } = takePrefixWithinBudget(line, sC, sB); cur.push(head); cLen += head.length + 1; cBytes += Buffer.byteLength(head, 'utf8') + 1; flush(); line = rest; }
-    const nf = updateFenceState(line, active), lb = Buffer.byteLength(line, 'utf8');
-    if (cur.length > (active ? 1 : 0) && (cLen + line.length + 1 + (nf ? nf.len + 2 : 0) > maxLen || cBytes + lb + 1 + (nf ? nf.len + 4 : 0) > byteLim)) flush();
-    cur.push(line); cLen += line.length + 1; cBytes += lb + 1; if (nf !== active) setActive(nf);
+  let norm = String(text || '').trim();
+  if (!norm) return [''];
+  if (norm.indexOf('\r') >= 0) {
+    norm = norm.replace(/\r\n?/g, '\n').trim();
+    if (!norm) return [''];
   }
-  if (cur.length > (active ? 1 : 0) || (cur.length && !chunks.length)) { if (active) cur.push(active.char.repeat(active.len)); const j = cur.join('\n').trimEnd(); if (j) chunks.push(j); }
+  const charLim = Math.max(16, Number(maxLen) || 7000);
+  const byteLim = Math.max(64, Number(maxUtf8Bytes) || 22_000);
+  if (norm.length <= charLim && (norm.length * 3 <= byteLim || Buffer.byteLength(norm, 'utf8') <= byteLim) && norm.indexOf('```') < 0 && norm.indexOf('~~~') < 0) {
+    return [norm];
+  }
+  const fast = splitMarkdownChunksFast(norm, charLim, byteLim);
+  if (fast) return fast;
+
+  const chunks = [];
+  let cur = null, prefixHdr = '', prefixHdrBytes = 0, rangeStart = -1, rangeEnd = -1, lineCount = 0;
+  let cLen = 0, cBytes = 0, cBytesExact = true, measuredEnd = -1, measuredBytes = 0;
+  let active = null, fHdr = '', fBytes = 0, fHdrReady = true;
+  const canTrackFence = (f) => Boolean(f && f.len * 2 + 4 <= charLim && f.len * 2 + 6 <= byteLim);
+
+  const ensureFenceHdr = () => {
+    if (fHdrReady) return;
+    fHdrReady = true;
+    if (!active) { fHdr = ''; fBytes = 0; return; }
+    const maxHdrC = Math.min(Math.floor(charLim * 0.45), charLim - active.len - 4);
+    const maxHdrB = Math.min(Math.floor(byteLim * 0.45), byteLim - active.len - 6);
+    const hdrLen = active.hdrEnd - active.hdrStart;
+    if (hdrLen <= maxHdrC) {
+      const s = norm.slice(active.hdrStart, active.hdrEnd);
+      const hb = Buffer.byteLength(s, 'utf8');
+      if (hb <= maxHdrB) { fHdr = s; fBytes = hb; return; }
+    }
+    fHdr = active.char.repeat(active.len);
+    fBytes = active.len;
+  };
+
+  const setActive = (f, bareStr = '') => {
+    active = f;
+    if (!f) { fHdr = ''; fBytes = 0; fHdrReady = true; return; }
+    if (bareStr) { fHdr = bareStr; fBytes = bareStr.length; fHdrReady = true; return; }
+    fHdrReady = false;
+  };
+
+  // Strictly O(N) byte sync: each byte of `norm` is measured by Buffer.byteLength at most once.
+  const syncCurBytes = () => {
+    if (cBytesExact) return;
+    if (cur !== null) {
+      cBytes = cur.length ? Buffer.byteLength(cur.join('\n'), 'utf8') : 0;
+    } else if (rangeStart >= 0) {
+      if (measuredEnd < rangeEnd) {
+        measuredBytes += Buffer.byteLength(norm.slice(measuredEnd, rangeEnd), 'utf8');
+        measuredEnd = rangeEnd;
+      }
+      cBytes = prefixHdr ? prefixHdrBytes + 1 + measuredBytes : measuredBytes;
+    } else {
+      cBytes = prefixHdr ? prefixHdrBytes : 0;
+    }
+    cBytesExact = true;
+  };
+
+  const materializeCur = () => {
+    if (cur !== null) return;
+    syncCurBytes();
+    cur = [];
+    if (prefixHdr) { cur.push(prefixHdr); prefixHdr = ''; prefixHdrBytes = 0; }
+    if (rangeStart >= 0) { cur.push(norm.slice(rangeStart, rangeEnd)); rangeStart = -1; rangeEnd = -1; measuredEnd = -1; measuredBytes = 0; }
+  };
+
+  const flush = () => {
+    if (lineCount === 0) return;
+    let j;
+    if (cur !== null) {
+      if (active) cur.push(active.char.repeat(active.len));
+      j = cur.join('\n').trimEnd();
+      cur = null;
+    } else {
+      const body = rangeStart >= 0 ? norm.slice(rangeStart, rangeEnd) : '';
+      j = prefixHdr ? (body ? `${prefixHdr}\n${body}` : prefixHdr) : body;
+      if (active) j = `${j}\n${active.char.repeat(active.len)}`;
+      j = j.trimEnd();
+    }
+    if (j) chunks.push(j);
+    if (active) ensureFenceHdr();
+    prefixHdr = active ? fHdr : '';
+    prefixHdrBytes = active ? fBytes : 0;
+    rangeStart = -1;
+    rangeEnd = -1;
+    measuredEnd = -1;
+    measuredBytes = 0;
+    lineCount = prefixHdr ? 1 : 0;
+    cLen = prefixHdr ? prefixHdr.length : 0;
+    cBytes = prefixHdrBytes;
+    cBytesExact = true;
+  };
+
+  const pushStrLine = (str, strBytes) => {
+    materializeCur();
+    const sep = lineCount > 0 ? 1 : 0;
+    cur.push(str);
+    lineCount += 1;
+    cLen += sep + str.length;
+    cBytes += sep + strBytes;
+  };
+
+  const emitSplitLine = (rawStr) => {
+    const closeExtra = active ? active.len + 1 : 0;
+    let rem = rawStr;
+    let remBytes = Buffer.byteLength(rem, 'utf8');
+    while (rem.length > 0) {
+      syncCurBytes();
+      const sep = lineCount > 0 ? 1 : 0;
+      let availC = charLim - cLen - sep - closeExtra;
+      let availB = byteLim - cBytes - sep - closeExtra;
+      const remChangesFence = updateFenceStateRange(rem, 0, rem.length, active) !== active;
+      if (rem.length <= availC && remBytes <= availB && !remChangesFence) {
+        pushStrLine(rem, remBytes);
+        return;
+      }
+      if ((rem.length > availC || remBytes > availB) && lineCount > (active ? 1 : 0)) {
+        flush();
+        continue;
+      }
+      if (lineCount === 1 && active && cLen > active.len && (availC < 4 || availB < 8)) {
+        materializeCur();
+        const bare = active.char.repeat(active.len);
+        cur[0] = bare;
+        cLen = bare.length;
+        cBytes = bare.length;
+        cBytesExact = true;
+        availC = charLim - cLen - 1 - closeExtra;
+        availB = byteLim - cBytes - 1 - closeExtra;
+      }
+      const sliceC = Math.max(2, availC), sliceB = Math.max(4, availB);
+      let { head, rest, headBytes } = takePrefixWithinBudget(rem, sliceC, sliceB);
+      if (updateFenceStateRange(head, 0, head.length, active) !== active) {
+        let ws = 0;
+        while (ws < head.length && (head.charCodeAt(ws) === 32 || head.charCodeAt(ws) === 9)) ws += 1;
+        const safeC = ws > 0 && ws + 2 > sliceC ? ws : Math.min(sliceC, ws + 2);
+        ({ head, rest, headBytes } = takePrefixWithinBudget(rem, Math.max(1, safeC), sliceB));
+      }
+      if ((head.length > availC || headBytes > availB) && lineCount > (active ? 1 : 0)) {
+        flush();
+        continue;
+      }
+      pushStrLine(head, headBytes);
+      rem = rest;
+      remBytes = rem.length ? Buffer.byteLength(rem, 'utf8') : 0;
+    }
+  };
+
+  for (let pos = 0, totalLen = norm.length; pos <= totalLen;) {
+    const nl = norm.indexOf('\n', pos);
+    const lineEnd = nl >= 0 ? nl : totalLen;
+    const nextPos = nl >= 0 ? nl + 1 : totalLen + 1;
+    const lineLen = lineEnd - pos;
+
+    const c0 = pos < lineEnd ? norm.charCodeAt(pos) : 0;
+    const nf = (c0 === 96 || c0 === 126 || c0 === 32 || c0 === 9) ? updateFenceStateRange(norm, pos, lineEnd, active) : active;
+
+    // Case 1: Closing fence line
+    if (active && nf === null) {
+      const isCleanBare = lineLen === active.len && c0 === active.char.charCodeAt(0);
+      if (isCleanBare && cur === null && (rangeStart < 0 || rangeEnd + 1 === pos)) {
+        const sep = lineCount > 0 ? 1 : 0;
+        if (rangeStart < 0) { rangeStart = pos; measuredEnd = pos; measuredBytes = 0; }
+        rangeEnd = lineEnd;
+        lineCount += 1;
+        cLen += sep + lineLen;
+        cBytes += sep + lineLen;
+        if (cBytesExact) { measuredEnd = lineEnd; measuredBytes += sep + lineLen; }
+      } else {
+        const bare = active.char.repeat(active.len);
+        pushStrLine(bare, bare.length);
+      }
+      setActive(null);
+      pos = nextPos;
+      continue;
+    }
+
+    // Case 2: Opening fence line
+    if (!active && nf !== null) {
+      if (!canTrackFence(nf)) {
+        emitSplitLine(norm.slice(pos, lineEnd));
+        pos = nextPos;
+        continue;
+      }
+      const closeExtra = nf.len + 1;
+      const maxHdrC = Math.min(Math.floor(charLim * 0.45), charLim - nf.len - 4);
+      const maxHdrB = Math.min(Math.floor(byteLim * 0.45), byteLim - nf.len - 6);
+      const sep = lineCount > 0 ? 1 : 0;
+      const upperB = cBytes + sep + lineLen * 3 + closeExtra;
+      if (lineLen <= maxHdrC && lineLen * 3 <= maxHdrB && cLen + sep + lineLen + closeExtra <= charLim && upperB <= byteLim) {
+        if (cur === null && (rangeStart < 0 || rangeEnd + 1 === pos)) {
+          if (rangeStart < 0) { rangeStart = pos; measuredEnd = pos; measuredBytes = 0; }
+          rangeEnd = lineEnd;
+          lineCount += 1;
+          cLen += sep + lineLen;
+          cBytes = upperB - closeExtra;
+          cBytesExact = false;
+        } else {
+          const s = norm.slice(pos, lineEnd);
+          pushStrLine(s, Buffer.byteLength(s, 'utf8'));
+        }
+        setActive(nf);
+        pos = nextPos;
+        continue;
+      }
+      const lineStr = norm.slice(pos, lineEnd);
+      const lb = Buffer.byteLength(lineStr, 'utf8');
+      if (lineLen > maxHdrC || lb > maxHdrB || lineLen + closeExtra > charLim || lb + closeExtra > byteLim) {
+        const bare = nf.char.repeat(nf.len);
+        syncCurBytes();
+        const s0 = lineCount > 0 ? 1 : 0;
+        if (lineCount > 0 && (bare.length + closeExtra > charLim - cLen - s0 || bare.length + closeExtra > byteLim - cBytes - s0)) {
+          flush();
+        }
+        pushStrLine(bare, bare.length);
+        setActive({ char: nf.char, len: nf.len, hdrStart: 0, hdrEnd: 0 }, bare);
+        const extra = norm.slice(nf.fenceEnd, lineEnd).trimEnd();
+        if (extra) emitSplitLine(extra);
+        pos = nextPos;
+        continue;
+      }
+      syncCurBytes();
+      if ((lineLen > charLim - cLen - sep - closeExtra || lb > byteLim - cBytes - sep - closeExtra) && lineCount > 0) {
+        flush();
+      }
+      const s2 = lineCount > 0 ? 1 : 0;
+      if (cur === null && (rangeStart < 0 || rangeEnd + 1 === pos)) {
+        if (rangeStart < 0) { rangeStart = pos; measuredEnd = pos; measuredBytes = 0; }
+        rangeEnd = lineEnd;
+        lineCount += 1;
+        cLen += s2 + lineLen;
+        cBytes += s2 + lb;
+        measuredEnd = lineEnd;
+        measuredBytes += s2 + lb;
+        cBytesExact = true;
+      } else {
+        pushStrLine(lineStr, lb);
+      }
+      setActive(nf);
+      pos = nextPos;
+      continue;
+    }
+
+    // Case 3: Normal content line (active unchanged)
+    const closeExtra = active ? active.len + 1 : 0;
+    const sep = lineCount > 0 ? 1 : 0;
+    const upperB = cBytes + sep + lineLen * 3 + closeExtra;
+    if (cLen + sep + lineLen + closeExtra <= charLim && upperB <= byteLim) {
+      if (cur === null && (rangeStart < 0 || rangeEnd + 1 === pos)) {
+        if (rangeStart < 0) { rangeStart = pos; measuredEnd = pos; measuredBytes = 0; }
+        rangeEnd = lineEnd;
+        lineCount += 1;
+        cLen += sep + lineLen;
+        cBytes = upperB - closeExtra;
+        cBytesExact = false;
+      } else {
+        const s = norm.slice(pos, lineEnd);
+        pushStrLine(s, Buffer.byteLength(s, 'utf8'));
+      }
+      pos = nextPos;
+      continue;
+    }
+
+    // Exceeded charLim OR upper-bound byteLim: sync exact bytes (O(N) incremental) only when needed.
+    if (cLen + sep + lineLen + closeExtra > charLim && lineCount > (active ? 1 : 0)) {
+      flush();
+    } else {
+      syncCurBytes();
+    }
+    const lineStr = norm.slice(pos, lineEnd);
+    const lb = Buffer.byteLength(lineStr, 'utf8');
+    let s1 = lineCount > 0 ? 1 : 0;
+    let availC = charLim - cLen - s1 - closeExtra;
+    let availB = byteLim - cBytes - s1 - closeExtra;
+    if ((lineLen > availC || lb > availB) && lineCount > (active ? 1 : 0)) {
+      flush();
+      s1 = lineCount > 0 ? 1 : 0;
+      availC = charLim - cLen - s1 - closeExtra;
+      availB = byteLim - cBytes - s1 - closeExtra;
+    }
+    if (lineLen <= availC && lb <= availB) {
+      if (cur === null && (rangeStart < 0 || rangeEnd + 1 === pos)) {
+        if (rangeStart < 0) { rangeStart = pos; measuredEnd = pos; measuredBytes = 0; }
+        rangeEnd = lineEnd;
+        lineCount += 1;
+        cLen += s1 + lineLen;
+        cBytes += s1 + lb;
+        measuredEnd = lineEnd;
+        measuredBytes += s1 + lb;
+        cBytesExact = true;
+      } else {
+        pushStrLine(lineStr, lb);
+      }
+    } else {
+      emitSplitLine(lineStr);
+    }
+    pos = nextPos;
+  }
+
+  if (lineCount > (active ? 1 : 0) || (lineCount > 0 && !chunks.length)) {
+    flush();
+  }
   return chunks.length ? chunks : [''];
 }
 
@@ -153,7 +568,7 @@ export function getActivePendingCommand(chatState, now = Date.now()) {
   const p = chatState?.pendingCommand; if (!p || typeof p !== 'object') return null;
   const prefix = String(p.prefix || '').trim(), armedAt = Number(p.armedAt || 0);
   if (!isValidCommandPrefix(prefix) || (armedAt > 0 && now - armedAt > PENDING_COMMAND_TTL_MS)) return null;
-  const template = typeof p.template === 'string' ? p.template.trim().slice(0, 48) : '';
+  const template = typeof p.template === 'string' ? safeSliceUtf16(p.template.trim(), 0, 48) : '';
   return { prefix, kind: p.kind === 'skill' ? 'skill' : 'builtin', armedAt, ...(template ? { template } : {}) };
 }
 export function consumePendingCommand(chatState, rawText, { hasAttachments = false, now = Date.now() } = {}) {
@@ -174,8 +589,12 @@ function getModeAndNotifyView(chatState, config) {
   const notifyMode = resolveStopNotifyMode(config), idleSeconds = Math.max(10, Number(config?.notifications?.awayIdleSeconds || 120)), awayMin = Math.max(1, Math.round(idleSeconds / 60));
   return { cwd, mode, model, effort, isTempFull, remainingMin, modeDisplay, notifyMode, idleSeconds, awayMin, notifyLabel: notifyMode === 'on' ? '🔔 始终提醒' : notifyMode === 'away' ? `🧠 仅离开电脑时（空闲 ≥ ${awayMin}m）` : '🔕 已关闭' };
 }
-const fmtTimeout = (sec) => { const n = Number(sec); return !n || n <= 0 ? '不限时' : Math.floor(n) >= 60 ? `${Math.round(Math.floor(n) / 60)} 分钟（${Math.floor(n)}s）` : `${Math.floor(n)} 秒`; };
-const resolveTimeoutDisplay = (chatState, config) => { const p = (v) => (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.floor(Number(v)) : null); const g = p(config?.agy?.timeoutSeconds) ?? 3600, c = p(chatState?.timeoutSeconds), e = c ?? g; return { effectiveSec: e, globalSec: g, hasOverride: c !== null, effectiveLabel: fmtTimeout(e), globalLabel: fmtTimeout(g) }; };
+const resolveTimeoutDisplay = (chatState, config) => {
+  const g = resolveEffectiveTimeoutSeconds(null, config);
+  const e = resolveEffectiveTimeoutSeconds(chatState, config);
+  const hasOverride = isValidTimeoutValue(chatState?.timeoutSeconds);
+  return { effectiveSec: e, globalSec: g, hasOverride, effectiveLabel: formatTimeoutLabel(e), globalLabel: formatTimeoutLabel(g) };
+};
 
 export function buildControlPanelCard({ chatState, config, isRunning = false, uptimeText = '', queueLength = 0, threadRootId = '', activeParallelCount = 0, parkedSessionCount = 0, maxConcurrentRuns = 4, panelActionUsage = null, quotaWarning = '' }) {
   const v = getModeAndNotifyView(chatState, config), convId = chatState?.conversationId || '', quickDirs = discoverQuickDirs(config, v.cwd), canCwd = canonicalizeDirPath(v.cwd);
@@ -186,7 +605,7 @@ export function buildControlPanelCard({ chatState, config, isRunning = false, up
     threadRootId && `- **所属话题**：\`${threadRootId.slice(0, 12)}\`（独立并行会话）`, `- **工作目录**：\`${v.cwd}\``, `- **执行模式**：${v.modeDisplay}`, `- **当前模型**：\`${v.model || 'default (随 CLI 配置)'}\``,
     quotaWarning && `- **额度预警**：${quotaWarning}`, `- **推理强度**：\`${v.effort || 'default (随 CLI 配置)'}\``, `- **电脑端提醒**：${v.notifyLabel}`,
     `- **当前会话**：\`${convId ? convId.slice(0, 8) : '(未开始，下条消息新建)'}\`${chatState?.originDesktopSession?.id ? ` · 关联桌面 \`${chatState.originDesktopSession.id.slice(0, 8)}\`` : ''}`,
-    ph && `- **待注入上下文**：已挂接电脑端「${(ph.title || '').slice(0, 24)}」（下条消息自动注入）`, ap && `- **已预选命令**：\`${ap.prefix}\`（下条消息自动拼接）`,
+    ph && `- **待注入上下文**：已挂接电脑端「${safeSliceUtf16(ph.title || '', 0, 24)}」（下条消息自动注入）`, ap && `- **已预选命令**：\`${ap.prefix}\`（下条消息自动拼接）`,
     `- **运行状态**：${isRunning ? '⏳ 正在执行任务' : '🟢 空闲'}${badges}`, uptimeText && `- **守护进程在线**：\`${uptimeText}\``,
   ].filter(Boolean);
   const activeRow = [...(isRunning ? [ipBtn('🛑 立即中止', 'stop', {}, 'danger')] : []), ...(queueLength > 0 ? [ipBtn(`📋 队列(${queueLength})`, 'queue_list')] : []), ...(ap ? [ipBtn(`❌ 取消 ${truncateSafe(ap.prefix, 9)}`, 'clear_pending_cmd', {}, 'danger')] : []), ...(activeParallelCount > 0 || parkedSessionCount > 0 ? [PANEL_CATALOG.running_list] : [])];
@@ -318,7 +737,7 @@ export function buildPluginUpdateCard({ updateInfo = null, isRunning = false, up
     else { const refDesc = [info.remoteVersion && `v${info.remoteVersion}`, info.remoteCommit].filter(Boolean).join(' · '); lines.push(info.behindCount > 0 ? `- **远端提交**：🆕 领先本地 **${info.behindCount}** 个提交${refDesc ? `（\`${refDesc}\`）` : ''}` : `- **远端提交**：✅ 已同步最新${refDesc ? `（\`${refDesc}\`）` : ''}`); if (info.aheadCount > 0) lines.push(`- **本地提交**：⚠️ 存在 **${info.aheadCount}** 个未推送本地提交`); }
     if (info.isDirty) lines.push(`- **工作区状态**：⚠️ 有未提交本地改动${info.dirtyFiles?.length ? `（${info.dirtyFiles.slice(0, 4).map((f) => `\`${f}\``).join('、')}）` : ''}`);
   }
-  if (info.incomingCommits?.length) lines.push('', `**待更新提交（最近 ${Math.min(6, info.incomingCommits.length)} 条）：**`, ...info.incomingCommits.slice(0, 6).map((c) => `- \`${c.hash}\` ${sanitizeForFeishuMarkdown(String(c.subject || '').slice(0, 80))}${c.date ? ` (${c.date})` : ''}`), ...(info.behindCount > 6 ? [`- _…共 ${info.behindCount} 个新提交_`] : []));
+  if (info.incomingCommits?.length) lines.push('', `**待更新提交（最近 ${Math.min(6, info.incomingCommits.length)} 条）：**`, ...info.incomingCommits.slice(0, 6).map((c) => `- \`${c.hash}\` ${sanitizeForFeishuMarkdown(safeSliceUtf16(String(c.subject || ''), 0, 80))}${c.date ? ` (${c.date})` : ''}`), ...(info.behindCount > 6 ? [`- _…共 ${info.behindCount} 个新提交_`] : []));
   if (info.hasNewRelease && info.latestRelease?.bodySummary) lines.push('', '**Release 说明摘要：**', sanitizeForFeishuMarkdown(info.latestRelease.bodySummary));
   if (error) lines.push('', `❌ **操作失败**：${sanitizeForFeishuMarkdown(String(error))}`);
   else if (updateResult && !updateResult.ok && updateResult.error) lines.push('', `❌ **升级未完成**：${sanitizeForFeishuMarkdown(String(updateResult.error))}`);
@@ -370,7 +789,7 @@ export const buildScopesCard = ({ scopes = [], granted = [], pending = [], apply
 export const buildGitStatusCard = ({ cwd, gitInfo }) => !gitInfo?.isRepo ? buildCard({ title: '🌿 Git 状态', template: 'grey', markdown: `- **当前目录**：\`${cwd}\`\n- **状态**：当前目录不是 Git 仓库（\`${sanitizeForFeishuMarkdown(gitInfo?.error || 'not a git repository')}\`）`, buttonRows: [[ipBtn('📁 切换目录', 'dirs'), ipBtn('⬅️ 返回面板', 'panel')]] }) : (() => { const st = Array.isArray(gitInfo.statusLines) ? gitInfo.statusLines : [], cm = Array.isArray(gitInfo.commits) ? gitInfo.commits : []; return buildCard({ title: '🌿 Git 仓库状态', template: st.length ? 'wathet' : 'green', markdown: [`- **当前目录**：\`${cwd}\``, `- **当前分支**：\`${sanitizeForFeishuMarkdown(gitInfo.branch || 'HEAD')}\``, `- **工作区变更**：${st.length ? `${st.length} 个文件` : '✅ 干净（无未提交改动）'}`, ...(st.length ? ['', '```text', `${st.slice(0, 20).join('\n')}${st.length > 20 ? `\n...其余 ${st.length - 20} 条` : ''}`, '```'] : []), ...(cm.length ? ['', '**最近 5 条提交：**', '```text', cm.join('\n'), '```'] : [])].join('\n'), buttonRows: [[ipBtn('🔄 刷新 Git', 'git', {}, 'primary'), ipBtn('📁 切换目录', 'dirs'), ipBtn('⬅️ 返回面板', 'panel')]], footer: '零延迟本地查询（不消耗模型额度）' }); })();
 export const buildEffortCard = (cur = '') => buildCard({ title: '🎛️ 推理强度设置 (Reasoning Effort)', template: 'blue', markdown: `- **当前强度**：\`${cur || 'default (随 CLI 配置)'}\`\n\n简单查找可用 \`none\` / \`low\` 提速；日常均衡用 \`medium\`；复杂架构改造或定位疑难 bug 可调为 \`high\` / \`xhigh\` / \`max\`。`, buttonRows: [[ipBtn('default (随 CLI)', 'effort', { arg: 'default' }, !cur ? 'primary' : 'default'), ipBtn('🧠 切换模型', 'models')], ...chunkButtons([['none', '💨 none (关闭思考)'], ['low', '⚡ low (极速)'], ['medium', '⚖️ medium (均衡)'], ['high', '🧠 high (深入)'], ['xhigh', '🔥 xhigh (深度)'], ['max', '🚀 max (极限)']].map(([id, l]) => ipBtn(l, 'effort', { arg: id }, cur === id ? 'primary' : 'default')), 2), [ipBtn('⬅️ 返回面板', 'panel')]], footer: '也可在聊天发送 /effort <none|low|medium|high|xhigh|max|default>' });
 
-const agoCompact = (ms) => { if (!ms) return '未知时间'; const s = Math.max(0, Math.floor((Date.now() - ms) / 1000)), m = Math.floor(s / 60), h = Math.floor(m / 60); return s < 60 ? `${s}秒前` : m < 60 ? `${m}分钟前` : h < 24 ? `${h}小时前` : `${Math.floor(h / 24)}天前`; };
+const agoCompact = (ms) => formatRelativeTime(ms, { compact: true });
 export function buildDesktopSessionsCard({ items = [], query = '', filter = 'all', currentConvId = '', pendingHandoffId = '' } = {}) {
   const sq = String(query || '').trim(), vis = items.slice(0, 8), lines = sq ? [`🔍 搜索关键词：\`${sq}\`（命中 ${items.length} 条）`, ''] : [];
   if (!vis.length) lines.push(sq ? '未在本地电脑端历史对话中找到匹配记录。可尝试换个关键词或切换筛选范围。' : '暂未扫描到电脑端历史对话记录。');
@@ -406,10 +825,10 @@ export function buildTimeoutCard({ chatState = null, config = {} } = {}) {
 export function buildTasksCard({ items = [], filter = 'open', authStatus = null, error = '' } = {}) {
   const sf = ['open', 'done', 'all'].includes(filter) ? filter : 'open';
   if (!authStatus?.authorized || /FEISHU_USER_AUTH_REQUIRED|尚未完成飞书用户授权|授权已过期|缺少 refresh_token/i.test(String(error || ''))) {
-    return buildCard({ title: '✅ 飞书任务中心（待授权）', template: 'orange', markdown: `- **当前状态**：🔒 尚未完成飞书用户 OAuth 授权（或授权已过期）${error ? `\n- **详细信息**：\`${sanitizeForFeishuMarkdown(String(error).slice(0, 220))}\`` : ''}\n\n**一次性授权步骤（3 步）：**\n1. 飞书开放平台 → **安全设置 → 重定向 URL**：添加 \`http://127.0.0.1:18923/callback\`\n2. 飞书开放平台 → **权限管理** 开通权限：\`offline_access\`、\`task:task:read\`、\`task:task:write\`、\`task:tasklist:read\` 并发布新版本\n3. 在本机终端运行一次（会自动启动本机回调服务并弹出带 state 校验的安全授权页）：\n\`\`\`bash\nnode ${path.join(getPluginRoot(), 'scripts', 'cli.mjs')} auth\n\`\`\``, buttonRows: [[ipBtn('🔄 重新检查', 'tasks', { filter: sf }, 'primary'), ipBtn('🔐 权限自检', 'scopes'), ipBtn('⬅️ 返回面板', 'panel')]], footer: '授权凭证以本地受保护存储存于 ~/.config/antigravity-feishu/user-auth.json（0600），支持自动刷新续期' });
+    return buildCard({ title: '✅ 飞书任务中心（待授权）', template: 'orange', markdown: `- **当前状态**：🔒 尚未完成飞书用户 OAuth 授权（或授权已过期）${error ? `\n- **详细信息**：\`${sanitizeForFeishuMarkdown(safeSliceUtf16(String(error), 0, 220))}\`` : ''}\n\n**一次性授权步骤（3 步）：**\n1. 飞书开放平台 → **安全设置 → 重定向 URL**：添加 \`http://127.0.0.1:18923/callback\`\n2. 飞书开放平台 → **权限管理** 开通权限：\`offline_access\`、\`task:task:read\`、\`task:task:write\`、\`task:tasklist:read\` 并发布新版本\n3. 在本机终端运行一次（会自动启动本机回调服务并弹出带 state 校验的安全授权页）：\n\`\`\`bash\nnode ${path.join(getPluginRoot(), 'scripts', 'cli.mjs')} auth\n\`\`\``, buttonRows: [[ipBtn('🔄 重新检查', 'tasks', { filter: sf }, 'primary'), ipBtn('🔐 权限自检', 'scopes'), ipBtn('⬅️ 返回面板', 'panel')]], footer: '授权凭证以本地受保护存储存于 ~/.config/antigravity-feishu/user-auth.json（0600），支持自动刷新续期' });
   }
   const vis = Array.isArray(items) ? items.slice(0, 10) : [], fTitle = sf === 'open' ? '未完成' : sf === 'done' ? '已完成' : '全部';
-  const lines = [`- **视图**：\`${fTitle}\`（展示 ${vis.length}${Array.isArray(items) && items.length > vis.length ? ` / ${items.length}` : ''} 条）`, ...(error ? [`- **接口提示**：\`${sanitizeForFeishuMarkdown(String(error).slice(0, 200))}\``] : []), '', ...(vis.length ? vis.flatMap((it, i) => [`${i + 1}. ${it.completed ? '✅' : '⬜'} **${cleanMd(it.summary || '(无标题任务)')}**${it.dueText ? ` · ⏰ \`${it.dueText}\`` : ''}${it.guid ? ` \`${it.guid.slice(0, 8)}\`` : ''}`, ...(it.description ? [`   > ${sanitizeForFeishuMarkdown(truncateSafe(String(it.description).replace(/\s+/g, ' ').trim(), 59))}`] : [])]) : ['_（当前视图下暂无任务）_'])];
+  const lines = [`- **视图**：\`${fTitle}\`（展示 ${vis.length}${Array.isArray(items) && items.length > vis.length ? ` / ${items.length}` : ''} 条）`, ...(error ? [`- **接口提示**：\`${sanitizeForFeishuMarkdown(safeSliceUtf16(String(error), 0, 200))}\``] : []), '', ...(vis.length ? vis.flatMap((it, i) => [`${i + 1}. ${it.completed ? '✅' : '⬜'} **${cleanMd(it.summary || '(无标题任务)')}**${it.dueText ? ` · ⏰ \`${it.dueText}\`` : ''}${it.guid ? ` \`${it.guid.slice(0, 8)}\`` : ''}`, ...(it.description ? [`   > ${sanitizeForFeishuMarkdown(truncateSafe(String(it.description).replace(/\s+/g, ' ').trim(), 59))}`] : [])]) : ['_（当前视图下暂无任务）_'])];
   const actBtns = vis.slice(0, 6).flatMap((it, i) => (it.guid ? [btn(`🤖 执行 #${i + 1}`, { cmd: 'task_run', arg: it.guid }, 'primary'), ipBtn(it.completed ? `↩️ 重开 #${i + 1}` : `✅ 完成 #${i + 1}`, 'task_toggle', { arg: it.guid, done: !it.completed, filter: sf })] : []));
   return buildCard({ title: `✅ 飞书任务中心（${fTitle}）`, template: error ? 'orange' : 'blue', markdown: lines.join('\n'), buttonRows: [[ipBtn('📋 未完成', 'tasks', { filter: 'open' }, sf === 'open' ? 'primary' : 'default'), ipBtn('✅ 已完成', 'tasks', { filter: 'done' }, sf === 'done' ? 'primary' : 'default'), ipBtn('📑 全部', 'tasks', { filter: 'all' }, sf === 'all' ? 'primary' : 'default')], ...chunkButtons(actBtns, 2), [ipBtn('🔄 刷新', 'tasks', { filter: sf }), ipBtn('⬅️ 返回面板', 'panel')]], footer: '支持 /tasks add 标题 | 说明 新建待办；直接发或引用任务卡片也可触发执行' });
 }
@@ -420,7 +839,7 @@ export function buildUsageCard({ snapshot = null, currentModel = '', fromCache =
   const lines = [...(stale && error ? [`> ⚠️ 实时刷新失败（${sanitizeForFeishuMarkdown(error)}），以下展示缓存数据`, ''] : []), `- **当前模型**：\`${currentModel || 'default (随 CLI 配置)'}\`${ag ? `（归属 **${ag.name}**）` : ''}`, ...(snapshot.groups || []).flatMap((g) => ['', `**${g.name}**${ag && g.key === ag.key ? '（当前使用）' : ''}`, ...(g.buckets || []).map((b) => { const lbl = b.window === '5h' ? '5 小时余量' : b.window === 'weekly' ? '每周余量' : b.name, rst = Boolean(b.resetAtMs && b.resetAtMs <= now), bd = !rst && b.remainingFraction <= DEFAULT_CRITICAL_QUOTA_THRESHOLD ? ' 🚨' : !rst && b.remainingFraction <= DEFAULT_LOW_QUOTA_THRESHOLD ? ' ⚠️' : '', cd = formatResetCountdown(b.resetAtMs, now); return `- ${lbl}：\`${formatQuotaBar(b.remainingFraction)}\` **${b.remainingPercent}%**${bd}${cd ? ` · ${cd}` : b.remainingPercent >= 100 ? ' · 满额' : ''}`; })])];
   return buildCard({ title: '📊 Antigravity 账户额度', template: tpl, markdown: lines.join('\n'), buttonRows: [[ipBtn('🔄 刷新额度', 'usage', { arg: 'refresh' }, 'primary'), ipBtn('🧠 切换模型', 'models'), ipBtn('⬅️ 返回面板', 'panel')]], footer: `更新于 ${ageMin < 1 ? '刚刚' : `${ageMin} 分钟前`}${fromCache ? '（缓存）' : '（实时）'} · 页脚仅在当前分组余量 ≤ 20% 时自动预警` });
 }
-const fmtElapsed = (s) => { const sec = Math.max(0, Math.floor(Number(s) || 0)), m = Math.floor(sec / 60); return sec < 60 ? `${sec}s` : m < 60 ? (sec % 60 ? `${m}m ${sec % 60}s` : `${m}m`) : `${Math.floor(m / 60)}h ${m % 60}m`; };
+const fmtElapsed = formatCompactDuration;
 export function buildRunningTasksCard({ items = [], currentRunKey = '', maxConcurrent = 4, totalQueued = 0 } = {}) {
   const list = Array.isArray(items) ? items : [];
   if (!list.length) return buildCard({ title: '📡 运行中与后台任务（0）', template: 'green', markdown: '当前没有正在执行或后台保活的任务。', buttonRows: [[ipBtn('🔄 刷新', 'running_list'), ipBtn('⬅️ 返回面板', 'panel')]], footer: '零延迟本地状态自检（不消耗模型额度）' });

@@ -19,20 +19,54 @@ export function isTransientNetworkError(err) {
   return TRANSIENT_MSG_RE.test(String(err?.message || err || ''));
 }
 
+const SECRET_KEY_RE = /(?:authorization|cookie|secret|token|password|passwd|credential|private[_-]?key|api[_-]?key)/i;
+const SECRET_STR_RE = /\b(Bearer|Basic|Token)\s+[^\s"',;]{4,}/gi;
+const SECRET_KV_RE = /\b(app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|app_access_token|api_key|private_key|password|passwd|secret)(\s*[=:]\s*)([^\s&"',;]+)/gi;
+const redactStr = (s) => String(s).replace(SECRET_STR_RE, '$1 [REDACTED]').replace(SECRET_KV_RE, '$1$2[REDACTED]');
+
 function summarizeAxiosLikeError(obj) {
-  if (!obj || typeof obj !== 'object' || typeof obj.message !== 'string') return null;
-  if (!('config' in obj) && !('request' in obj) && !('response' in obj) && !obj.isAxiosError) return null;
-  const parts = [obj.code && `code=${obj.code}`, obj.response?.status && `status=${obj.response.status}`, obj.response?.data?.code && `apiCode=${obj.response.data.code}`].filter(Boolean);
-  return `${obj.message}${parts.length ? ` (${parts.join(', ')})` : ''}`;
+  if (!obj || typeof obj !== 'object') return null;
+  try {
+    const looksAxios = Boolean(obj.isAxiosError || ('config' in obj && ('response' in obj || 'request' in obj || obj.config?.headers || obj.config?.url)));
+    if (!looksAxios) return null;
+    const parts = [obj.code && `code=${obj.code}`, obj.response?.status && `status=${obj.response.status}`, obj.response?.data?.code && `apiCode=${obj.response.data.code}`].filter(Boolean);
+    const msg = typeof obj.message === 'string' && obj.message ? redactStr(obj.message) : 'HTTP error';
+    return `${msg}${parts.length ? ` (${parts.join(', ')})` : ''}`;
+  } catch { return null; }
 }
 
-function summarizeLogArg(arg, depth = 0) {
-  if (depth > 4) return arg;
-  if (Array.isArray(arg)) {
-    const mapped = arg.map((item) => summarizeLogArg(item, depth + 1));
-    return mapped.length === 1 && typeof mapped[0] === 'string' ? mapped[0] : mapped;
+function summarizeLogArg(arg, depth = 0, seen = new WeakSet()) {
+  if (arg === null || arg === undefined) return arg;
+  if (typeof arg === 'string') return redactStr(arg);
+  if (typeof arg !== 'object') return arg;
+  if (Buffer.isBuffer(arg) || ArrayBuffer.isView(arg)) return '[Buffer]';
+  if (arg instanceof ArrayBuffer) return '[ArrayBuffer]';
+  if (seen.has(arg)) return '[Circular]';
+  if (depth > 6) return '[Truncated]';
+  const axiosSum = summarizeAxiosLikeError(arg);
+  if (axiosSum !== null) return axiosSum;
+  seen.add(arg);
+  try {
+    if (Array.isArray(arg)) {
+      const mapped = arg.map((item) => summarizeLogArg(item, depth + 1, seen));
+      return mapped.length === 1 && typeof mapped[0] === 'string' ? mapped[0] : mapped;
+    }
+    const out = arg instanceof Error
+      ? { name: (() => { try { return arg.name; } catch { return 'Error'; } })(), message: (() => { try { return redactStr(arg.message); } catch { return '[Unreadable]'; } })() }
+      : {};
+    for (const k of Object.keys(arg)) {
+      if (SECRET_KEY_RE.test(k)) { out[k] = '[REDACTED]'; continue; }
+      let v;
+      try { v = arg[k]; } catch { out[k] = '[Unreadable]'; continue; }
+      out[k] = summarizeLogArg(v, depth + 1, seen);
+    }
+    if (arg instanceof Error && 'cause' in arg && !('cause' in out)) {
+      try { out.cause = summarizeLogArg(arg.cause, depth + 1, seen); } catch { out.cause = '[Unreadable]'; }
+    }
+    return out;
+  } finally {
+    seen.delete(arg);
   }
-  return summarizeAxiosLikeError(arg) ?? arg;
 }
 
 export function createStderrLogger(prefix = 'lark') {

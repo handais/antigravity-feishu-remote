@@ -1,46 +1,157 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeAskQuestions } from './ask-question-bridge.mjs';
+import { formatRelativeTime, readFileSliceSync, safeSliceUtf16, setBounded } from './io-utils.mjs';
+
+export { formatRelativeTime };
 
 const TRANSCRIPT_TAIL_BYTES = 1536 * 1024, PLANNER_NEEDLE = Buffer.from('PLANNER_RESPONSE'), USER_INPUT_NEEDLE = Buffer.from('USER_INPUT'), TURN_NEEDLES = [PLANNER_NEEDLE, USER_INPUT_NEEDLE];
-const SAMPLE_BYTES = 64, SEAM_SCRATCH = Buffer.allocUnsafe(64), CARRY_SCRATCH = Buffer.allocUnsafe(32);
+const SAMPLE_BYTES = 64, SMALL_HASH_MAX = 256 * 1024, REPLY_INLINE_MAX = 256, SEAM_SCRATCH = Buffer.allocUnsafe(64), CARRY_SCRATCH = Buffer.allocUnsafe(32), VERIFY_SCRATCH = Buffer.allocUnsafe(256), SCAN_SCRATCH = Buffer.allocUnsafe(8192);
 const SUMMARY_COLS = 'conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, nesting_depth, app_data_dir';
 const DB_POOL = new Map(), META_QUERY_CACHE = new Map(), LIST_QUERY_CACHE = new Map(), REPLY_CACHE = new Map(), TURNS_CACHE = new Map();
-let cliNativeCache = { dir: '', mtimeNs: -1n, size: -1n, stamp: '', ids: new Set() };
-let storesCache = { root: null, stores: [] };
+const DB_STAMP_CACHE = new Map(), WATCHED_DIRS = new Map();
+let smallHashScratch = null;
+let cliNativeCache = { dir: '', mtimeMs: -1, size: -1, settledAtMs: Infinity, stamp: '', ids: new Set(), watchClean: false };
+let storesCache = { root: null, stores: [], byFilter: { all: [], cli: [], desktop: [] } };
+let transcriptPathMemo = { input: '', fullPath: '', mainPath: '' };
+let storeEpoch = 1;
+
+const hashBuf = (buf) => (typeof crypto.hash === 'function' ? crypto.hash('sha1', buf, 'latin1') : crypto.createHash('sha1').update(buf).digest('latin1'));
+function readExactInto(fd, buf, offset, len) {
+  let tot = 0;
+  while (tot < len) {
+    const n = fs.readSync(fd, buf, tot, len - tot, offset + tot);
+    if (n <= 0) break;
+    tot += n;
+  }
+  return buf.subarray(0, tot);
+}
+function hashFdRange(fd, offset, len) {
+  if (len <= 0) return '';
+  if (len <= SMALL_HASH_MAX) {
+    if (!smallHashScratch) smallHashScratch = Buffer.allocUnsafe(SMALL_HASH_MAX);
+    return hashBuf(readExactInto(fd, smallHashScratch, offset, len));
+  }
+  const h = crypto.createHash('sha1');
+  if (!smallHashScratch) smallHashScratch = Buffer.allocUnsafe(SMALL_HASH_MAX);
+  let pos = offset, rem = len;
+  while (rem > 0) {
+    const take = Math.min(rem, SMALL_HASH_MAX);
+    const sub = readExactInto(fd, smallHashScratch, pos, take);
+    if (!sub.length) break;
+    h.update(sub);
+    pos += sub.length;
+    rem -= sub.length;
+  }
+  return h.digest('latin1');
+}
+
+function clearRootWatchers() {
+  for (const entry of WATCHED_DIRS.values()) try { entry.watcher.close(); } catch {}
+  WATCHED_DIRS.clear();
+  DB_STAMP_CACHE.clear();
+  cliNativeCache.watchClean = false;
+  storeEpoch += 1;
+}
+
+function ensureDirWatched(dir, onDirty) {
+  if (!dir) return null;
+  let entry = WATCHED_DIRS.get(dir);
+  if (entry) {
+    entry.dirtyCbs.add(onDirty);
+    return entry;
+  }
+  try {
+    const dirtyCbs = new Set([onDirty]);
+    const fireDirty = () => {
+      for (const cb of dirtyCbs) try { cb(); } catch {}
+      storeEpoch += 1;
+    };
+    const watcher = fs.watch(dir, { persistent: false }, fireDirty);
+    entry = { watcher, dirtyCbs };
+    watcher.on('error', () => {
+      if (WATCHED_DIRS.get(dir) === entry) WATCHED_DIRS.delete(dir);
+      fireDirty();
+      try { watcher.close(); } catch {}
+    });
+    watcher.unref?.();
+    WATCHED_DIRS.set(dir, entry);
+    return entry;
+  } catch { return null; }
+}
 
 export const getGeminiRoot = () => process.env.FEISHU_REMOTE_GEMINI_DIR || path.join(os.homedir(), '.gemini');
 const resolveAppDataDir = (raw, fb) => { const r = String(raw || '').trim(); return !r ? fb : path.isAbsolute(r) ? r : path.join(getGeminiRoot(), r); };
-const getAppStores = () => {
+const getStoresCache = () => {
   const r = getGeminiRoot();
-  if (storesCache.root === r) return storesCache.stores;
+  if (storesCache.root === r) return storesCache;
+  clearRootWatchers();
   const make = (source, sourceLabel, sub) => { const dir = path.join(r, sub), dbPath = path.join(dir, 'conversation_summaries.db'); return { source, sourceLabel, dir, dbPath, walPath: `${dbPath}-wal` }; };
-  storesCache = { root: r, stores: [make('cli', 'CLI 会话', 'antigravity-cli'), make('desktop', '桌面端 App', 'antigravity'), make('ide', '桌面 IDE', 'antigravity-ide')] };
-  return storesCache.stores;
+  const stores = [make('cli', 'CLI 会话', 'antigravity-cli'), make('desktop', '桌面端 App', 'antigravity'), make('ide', '桌面 IDE', 'antigravity-ide')];
+  storesCache = { root: r, cliNativeDir: path.join(r, 'antigravity-cli', 'conversations'), stores, byFilter: { all: stores, cli: stores.filter((s) => s.source === 'cli'), desktop: stores.filter((s) => s.source !== 'cli') } };
+  return storesCache;
 };
+const getAppStores = () => getStoresCache().stores;
 const parseTimestampMs = (raw) => { const t = String(raw || '').trim(); if (!t) return 0; const ms = Date.parse(t.includes('T') ? t : t.replace(' ', 'T')); return Number.isFinite(ms) ? ms : 0; };
 const decodeWorkspaceUris = (raw) => { if (!raw) return ''; try { const a = JSON.parse(raw), f = Array.isArray(a) ? String(a[0] || '').trim() : ''; return f ? (f.startsWith('file://') ? fileURLToPath(f) : f) : ''; } catch { return ''; } };
-const setBounded = (cache, k, v, max = 512) => { if (cache.size >= max) cache.delete(cache.keys().next().value); cache.set(k, v); };
 
 function getCliNativeConversationSet() {
-  const dir = path.join(getGeminiRoot(), 'antigravity-cli', 'conversations');
+  const dir = getStoresCache().cliNativeDir;
+  if (cliNativeCache.dir === dir && cliNativeCache.watchClean && Date.now() > cliNativeCache.settledAtMs) {
+    return cliNativeCache.ids;
+  }
   let st = null;
-  try { st = fs.statSync(dir, { bigint: true, throwIfNoEntry: false }); } catch {}
-  if (!st || !st.isDirectory()) return (cliNativeCache = { dir, mtimeNs: -1n, size: -1n, stamp: '', ids: new Set() }).ids;
-  if (cliNativeCache.dir === dir && cliNativeCache.mtimeNs === st.mtimeNs && cliNativeCache.size === st.size) return cliNativeCache.ids;
+  try { st = fs.statSync(dir, { throwIfNoEntry: false }); } catch {}
+  if (!st || !st.isDirectory()) {
+    if (cliNativeCache.stamp !== '') storeEpoch += 1;
+    const parent = path.dirname(dir);
+    let pst = null;
+    try { pst = fs.statSync(parent, { throwIfNoEntry: false }); } catch {}
+    const watched = Boolean(pst && ensureDirWatched(parent, () => { cliNativeCache.watchClean = false; }));
+    const settledAtMs = pst ? pst.mtimeMs + 50 : Infinity;
+    return (cliNativeCache = { dir, mtimeMs: -1, size: -1, settledAtMs, stamp: '', ids: new Set(), watchClean: watched }).ids;
+  }
+  const watched = Boolean(ensureDirWatched(dir, () => { cliNativeCache.watchClean = false; }));
+  const settledAtMs = st.mtimeMs + 50;
+  if (cliNativeCache.dir === dir && cliNativeCache.mtimeMs === st.mtimeMs && cliNativeCache.size === st.size) {
+    cliNativeCache.watchClean = watched;
+    cliNativeCache.settledAtMs = settledAtMs;
+    return cliNativeCache.ids;
+  }
   const ids = new Set(); try { for (const n of fs.readdirSync(dir)) if (n.endsWith('.db')) ids.add(n.slice(0, -3)); } catch {}
-  return (cliNativeCache = { dir, mtimeNs: st.mtimeNs, size: st.size, stamp: `${st.mtimeNs}:${st.size}`, ids }).ids;
+  storeEpoch += 1;
+  return (cliNativeCache = { dir, mtimeMs: st.mtimeMs, size: st.size, settledAtMs, stamp: `${st.mtimeMs}:${st.size}`, ids, watchClean: watched }).ids;
 }
 
 export function getDbStamp(dbPath) {
+  const cached = DB_STAMP_CACHE.get(dbPath);
   try {
-    const st = fs.statSync(dbPath, { bigint: true, throwIfNoEntry: false });
-    if (!st) return '';
-    const w = fs.statSync(`${dbPath}-wal`, { bigint: true, throwIfNoEntry: false });
-    return w ? `${st.ino}:${st.mtimeNs}:${st.size}:${w.mtimeNs}:${w.size}` : `${st.ino}:${st.mtimeNs}:${st.size}:0:0`;
+    const st = fs.statSync(dbPath, { throwIfNoEntry: false });
+    if (!st) {
+      if (cached && cached.stamp !== '') { DB_STAMP_CACHE.delete(dbPath); storeEpoch += 1; }
+      return '';
+    }
+    if (cached && cached.stamp && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size) {
+      if (!cached.hadWal && cached.watchClean && Date.now() > cached.settledAtMs) return cached.stamp;
+      const w = fs.statSync(cached.walPath, { throwIfNoEntry: false });
+      const wMtime = w ? w.mtimeMs : 0, wCtime = w ? w.ctimeMs : 0, wSize = w ? w.size : 0;
+      if (cached.walMtimeMs === wMtime && cached.walCtimeMs === wCtime && cached.walSize === wSize) {
+        if (!w && !cached.hadWal && WATCHED_DIRS.has(cached.dir)) cached.watchClean = true;
+        return cached.stamp;
+      }
+    }
+    const dir = cached ? cached.dir : path.dirname(dbPath), walPath = cached ? cached.walPath : `${dbPath}-wal`;
+    const w = fs.statSync(walPath, { throwIfNoEntry: false });
+    const stamp = w ? `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}:${w.mtimeMs}:${w.size}` : `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}:0:0`;
+    const maxMtimeMs = w && w.mtimeMs > st.mtimeMs ? w.mtimeMs : st.mtimeMs;
+    const watched = Boolean(ensureDirWatched(dir, () => { const e = DB_STAMP_CACHE.get(dbPath); if (e) e.watchClean = false; }));
+    if (!cached || cached.stamp !== stamp) storeEpoch += 1;
+    setBounded(DB_STAMP_CACHE, dbPath, { dir, walPath, ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, hadWal: Boolean(w), walMtimeMs: w ? w.mtimeMs : 0, walCtimeMs: w ? w.ctimeMs : 0, walSize: w ? w.size : 0, stamp, settledAtMs: maxMtimeMs + 50, watchClean: watched }, 32);
+    return stamp;
   } catch { return ''; }
 }
 
@@ -88,15 +199,27 @@ function queryStoreSessions(store, queryText, filter, fetchLimit, cliIds, stamp)
 }
 
 export function listDesktopSessions({ query = '', filter = 'all', limit = 10 } = {}) {
-  const stores = getAppStores().filter((s) => !(filter === 'cli' && s.source !== 'cli') && !(filter === 'desktop' && s.source === 'cli'));
-  const cliIds = getCliNativeConversationSet(), lim = Math.max(1, Math.min(Number(limit) || 10, 50)), stamps = stores.map((s) => getDbStamp(s.dbPath));
-  const key = `${stores.map((s, i) => `${s.dir}=${stamps[i]}`).join('|')}|${cliNativeCache.stamp}|${query}|${filter}|${lim}`;
+  const sc = getStoresCache(), stores = filter === 'cli' ? sc.byFilter.cli : filter === 'desktop' ? sc.byFilter.desktop : sc.byFilter.all;
+  const cliIds = getCliNativeConversationSet(), lim = Math.max(1, Math.min(Number(limit) || 10, 50));
+  for (let i = 0; i < stores.length; i += 1) getDbStamp(stores[i].dbPath);
+  const key = `${storeEpoch}|${query}|${filter}|${lim}`;
   const hit = LIST_QUERY_CACHE.get(key);
-  if (hit) return hit.map((i) => ({ ...i }));
+  if (hit) {
+    const n = hit.length, res = new Array(n);
+    for (let i = 0; i < n; i += 1) res[i] = { ...hit[i] };
+    return res;
+  }
   const merged = new Map(), fetchLim = Math.max(30, lim * 3);
-  stores.forEach((store, idx) => { if (!stamps[idx]) return; for (const it of queryStoreSessions(store, query, filter, fetchLim, cliIds, stamps[idx])) if (it.id && (filter !== 'running' || it.running) && preferCand(it, merged.get(it.id))) merged.set(it.id, it); });
+  for (let i = 0; i < stores.length; i += 1) {
+    const store = stores[i], stamp = getDbStamp(store.dbPath);
+    if (!stamp) continue;
+    for (const it of queryStoreSessions(store, query, filter, fetchLim, cliIds, stamp)) if (it.id && (filter !== 'running' || it.running) && preferCand(it, merged.get(it.id))) merged.set(it.id, it);
+  }
   const out = [...merged.values()].sort((a, b) => b.lastModifiedMs - a.lastModifiedMs).slice(0, lim);
-  setBounded(LIST_QUERY_CACHE, key, out, 32); return out.map((i) => ({ ...i }));
+  setBounded(LIST_QUERY_CACHE, key, out, 32);
+  const res = new Array(out.length);
+  for (let i = 0; i < out.length; i += 1) res[i] = { ...out[i] };
+  return res;
 }
 
 const cleanUserInput = (raw) => { const m = String(raw || '').match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i); return (m ? m[1] : String(raw || '')).replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').replace(/\s+/g, ' ').trim(); };
@@ -150,7 +273,7 @@ function scanTranscriptReverse(tp, onEntry, { maxBytes = TRANSCRIPT_TAIL_BYTES, 
   const fd = extFd !== null ? extFd : fs.openSync(tp, 'r');
   let pos = size, chunkSize = 8192;
   const needles = !byteFilter ? null : Array.isArray(byteFilter) ? byteFilter : [byteFilter];
-  const parseAndRun = (b, lineStart) => { const t = b.toString('utf8').trim(); if (!t) return false; try { return onEntry(JSON.parse(t), lineStart) === true; } catch { return false; } };
+  const parseAndRun = (b, lineStart) => { const t = b.toString('utf8').trim(); if (!t) return false; try { return onEntry(JSON.parse(t), lineStart, b.length) === true; } catch { return false; } };
   // Keep fragments in reverse read order; join only when the line is complete and matches byteFilter.
   const fragments = [];
   const finishLine = (head, lineStart) => {
@@ -166,7 +289,9 @@ function scanTranscriptReverse(tp, onEntry, { maxBytes = TRANSCRIPT_TAIL_BYTES, 
   };
   try {
     while (pos > minPos) {
-      const readStart = Math.max(minPos, pos - chunkSize), readLen = pos - readStart, chunkBuf = Buffer.allocUnsafe(readLen), n = fs.readSync(fd, chunkBuf, 0, readLen, readStart);
+      const readStart = Math.max(minPos, pos - chunkSize), readLen = pos - readStart;
+      const chunkBuf = readLen <= SCAN_SCRATCH.length && !fragments.length ? SCAN_SCRATCH : Buffer.allocUnsafe(readLen);
+      const n = fs.readSync(fd, chunkBuf, 0, readLen, readStart);
       if (n <= 0) break;
       let lineEnd = n;
       while (lineEnd > 0) {
@@ -175,7 +300,7 @@ function scanTranscriptReverse(tp, onEntry, { maxBytes = TRANSCRIPT_TAIL_BYTES, 
         if (finishLine(chunkBuf.subarray(nl + 1, lineEnd), readStart + nl + 1)) return;
         lineEnd = nl;
       }
-      if (lineEnd) fragments.push(chunkBuf.subarray(0, lineEnd));
+      if (lineEnd) fragments.push(chunkBuf === SCAN_SCRATCH ? Buffer.from(chunkBuf.subarray(0, lineEnd)) : chunkBuf.subarray(0, lineEnd));
       pos = readStart;
       chunkSize = chunkSize < 65536 ? 65536 : 262144;
     }
@@ -183,12 +308,7 @@ function scanTranscriptReverse(tp, onEntry, { maxBytes = TRANSCRIPT_TAIL_BYTES, 
   } finally { if (extFd === null) fs.closeSync(fd); }
 }
 
-function readSliceSync(fd, offset, len) {
-  if (len <= 0) return Buffer.alloc(0);
-  const buf = Buffer.allocUnsafe(len);
-  const n = fs.readSync(fd, buf, 0, len, offset);
-  return n === len ? buf : buf.subarray(0, Math.max(0, n));
-}
+const readSliceSync = readFileSliceSync;
 
 function findScanBoundary(fd, size, tailSample) {
   if (size <= 0) return 0;
@@ -201,77 +321,203 @@ function findScanBoundary(fd, size, tailSample) {
   return nl >= 0 ? size - lookback + nl + 1 : (lookback === size ? 0 : -1);
 }
 
+function resolveTranscriptPaths(p) {
+  if (transcriptPathMemo.input === p) return transcriptPathMemo;
+  let fullPath = '', mainPath = '';
+  if (p.endsWith('.jsonl')) {
+    mainPath = p;
+    fullPath = path.basename(p) !== 'transcript_full.jsonl' ? path.join(path.dirname(p), 'transcript_full.jsonl') : '';
+  } else {
+    const dir = path.join(p, '.system_generated', 'logs');
+    fullPath = path.join(dir, 'transcript_full.jsonl');
+    mainPath = path.join(dir, 'transcript.jsonl');
+  }
+  transcriptPathMemo = { input: p, fullPath, mainPath };
+  return transcriptPathMemo;
+}
+
+const statFileRegular = (f) => {
+  if (!f) return null;
+  try { const st = fs.statSync(f, { throwIfNoEntry: false }); return st && st.isFile() ? st : null; } catch { return null; }
+};
+
 function resolveTranscriptCandidatesWithStat(input) {
   const p = String(input || '').trim(); if (!p) return [];
-  const statFile = (f) => { try { const st = fs.statSync(f, { bigint: true, throwIfNoEntry: false }); return st && st.isFile() ? st : null; } catch { return null; } };
+  const { fullPath, mainPath } = resolveTranscriptPaths(p);
+  const out = [];
   if (p.endsWith('.jsonl')) {
-    const st = statFile(p); if (!st) return [];
-    const out = [{ fp: p, st }];
-    if (path.basename(p) !== 'transcript_full.jsonl') {
-      const full = path.join(path.dirname(p), 'transcript_full.jsonl'), fst = statFile(full);
-      if (fst) out.unshift({ fp: full, st: fst });
-    }
+    const st = statFileRegular(mainPath); if (!st) return out;
+    if (fullPath) { const fst = statFileRegular(fullPath); if (fst) out.push({ fp: fullPath, st: fst }); }
+    out.push({ fp: mainPath, st });
     return out;
   }
-  const dir = path.join(p, '.system_generated', 'logs'), out = [];
-  for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
-    const f = path.join(dir, name), st = statFile(f);
-    if (st) out.push({ fp: f, st });
-  }
+  const fst = statFileRegular(fullPath); if (fst) out.push({ fp: fullPath, st: fst });
+  const mst = statFileRegular(mainPath); if (mst) out.push({ fp: mainPath, st: mst });
   return out;
 }
 
 export function extractLatestAskQuestion(brainDirOrFile) {
   for (const { fp, st } of resolveTranscriptCandidatesWithStat(brainDirOrFile)) {
-    let latest = null; try { scanTranscriptReverse(fp, (e) => { if (e?.type === 'PLANNER_RESPONSE') { latest = e; return true; } return false; }, { byteFilter: PLANNER_NEEDLE, knownSize: Number(st.size) }); } catch { continue; }
+    let latest = null; try { scanTranscriptReverse(fp, (e) => { if (e?.type === 'PLANNER_RESPONSE') { latest = e; return true; } return false; }, { byteFilter: PLANNER_NEEDLE, knownSize: st.size }); } catch { continue; }
     if (latest) { const qs = extractAskQs(latest.tool_calls); return qs.length ? qs : null; }
   }
   return null;
 }
 
-export function extractLatestAssistantReply(brainDirOrFile, { maxChars = 28000 } = {}) {
-  const limit = Math.max(100, Number(maxChars) || 28000);
-  for (const { fp, st } of resolveTranscriptCandidatesWithStat(brainDirOrFile)) {
-    const size = Number(st.size), key = `${fp}|${limit}`, hit = REPLY_CACHE.get(key);
-    if (hit && hit.ino === st.ino && hit.mtimeNs === st.mtimeNs && hit.size === size) { if (hit.val) return { ...hit.val }; continue; }
-    let latest = null, combinedText = '', replyStart = -1, fd = null;
-    try {
-      fd = fs.openSync(fp, 'r');
-      const windowMin = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
-      let usedIncremental = false;
-      if (hit && hit.ino === st.ino && size > hit.size && hit.size > 0 && hit.scanBoundary >= 0 && hit.tailSample.length > 0) {
-        const prevTail = readSliceSync(fd, hit.size - hit.tailSample.length, hit.tailSample.length);
-        const tailOk = prevTail.equals(hit.tailSample);
-        const replyOk = !hit.val || (hit.replyStart >= 0 && readSliceSync(fd, hit.replyStart, hit.replySample.length).equals(hit.replySample));
-        if (tailOk && replyOk) {
-          usedIncremental = true;
-          const scanMin = Math.max(hit.scanBoundary, windowMin);
-          scanTranscriptReverse(fp, (e, lineStart) => { if (e?.type !== 'PLANNER_RESPONSE') return false; const c = [typeof e?.content === 'string' ? e.content.replace(/\r\n/g, '\n').trim() : '', formatAskQs(e?.tool_calls)].filter(Boolean).join('\n\n'); if (!c) return false; latest = e; combinedText = c; replyStart = lineStart; return true; }, { byteFilter: PLANNER_NEEDLE, knownSize: size, fd, minPosOverride: scanMin, minPosIsLineStart: scanMin === 0 || scanMin === hit.scanBoundary });
-          const tailSample = readSliceSync(fd, Math.max(0, size - SAMPLE_BYTES), Math.min(SAMPLE_BYTES, size));
-          const scanBoundary = findScanBoundary(fd, size, tailSample);
-          if (latest) {
-            const val = { text: combinedText.length > limit ? `${combinedText.slice(0, limit)}\n\n...(内容较长，已截断，完整内容见本机日志文件)` : combinedText, totalChars: combinedText.length, truncated: combinedText.length > limit, stepIndex: latest.step_index ?? null, createdAt: String(latest.created_at || ''), sourceFile: fp, askQuestions: extractAskQs(latest.tool_calls) };
-            const replySample = replyStart >= 0 ? readSliceSync(fd, replyStart, Math.min(SAMPLE_BYTES, size - replyStart)) : Buffer.alloc(0);
-            setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeNs: st.mtimeNs, size, val, replyStart, replySample, tailSample, scanBoundary }, 64);
-            return { ...val };
+const cloneReplyVal = (v) => (!v ? null : {
+  ...v,
+  askQuestions: v.askQuestions?.length
+    ? v.askQuestions.map((q) => ({ ...q, options: Array.isArray(q?.options) ? [...q.options] : [] }))
+    : [],
+});
+
+function readAnchorMatches(fd, offset, expected) {
+  if (!expected?.length) return true;
+  const sub = readExactInto(fd, VERIFY_SCRATCH, offset, expected.length);
+  return sub.length === expected.length && sub.equals(expected);
+}
+
+function buildLargeAnchors(fd, size, prevAnchors = null, knownTail = null) {
+  const head = prevAnchors?.head?.length === SAMPLE_BYTES ? prevAnchors.head : readSliceSync(fd, 0, Math.min(SAMPLE_BYTES, size));
+  const reuseMid = Boolean(prevAnchors && prevAnchors.midOff >= Math.floor(size * 0.2) && prevAnchors.midOff <= Math.floor(size * 0.8));
+  const midOff = reuseMid ? prevAnchors.midOff : (size >> 1);
+  const mid = reuseMid ? prevAnchors.mid : readSliceSync(fd, midOff, Math.min(SAMPLE_BYTES, size - midOff));
+  const tail = knownTail || readSliceSync(fd, Math.max(0, size - SAMPLE_BYTES), Math.min(SAMPLE_BYTES, size));
+  return { head, midOff, mid, tail };
+}
+
+function verifyReplyCacheIntegrity(fd, hit, skipTailCheck = false) {
+  if (hit.size <= SMALL_HASH_MAX) {
+    return Boolean(hit.prefixHash) && hashFdRange(fd, 0, hit.size) === hit.prefixHash;
+  }
+  const a = hit.anchors;
+  if (!a || !a.tail?.length) return false;
+  if (!readAnchorMatches(fd, 0, a.head)) return false;
+  if (!readAnchorMatches(fd, a.midOff, a.mid)) return false;
+  if (!skipTailCheck && !readAnchorMatches(fd, hit.size - a.tail.length, a.tail)) return false;
+  if (hit.val) {
+    if (hit.replyStart < 0 || hit.replyLen <= 0) return false;
+    if (hit.replyStart === 0 && hit.replyLen <= a.head.length) return true;
+    if (hit.replyBuf) return readAnchorMatches(fd, hit.replyStart, hit.replyBuf);
+    if (!hit.replyHash || hashFdRange(fd, hit.replyStart, hit.replyLen) !== hit.replyHash) return false;
+  }
+  return true;
+}
+
+function captureReplyDigest(fd, replyStart, replyLen) {
+  if (replyStart < 0 || replyLen <= 0) return { replyBuf: null, replyHash: '' };
+  if (replyLen <= REPLY_INLINE_MAX) return { replyBuf: readSliceSync(fd, replyStart, replyLen), replyHash: '' };
+  return { replyBuf: null, replyHash: hashFdRange(fd, replyStart, replyLen) };
+}
+
+function scanLatestAssistantReply(fp, st, limit, key, hit) {
+  const size = st.size, settledAtMs = st.ctimeMs + 50;
+  let latest = null, combinedText = '', replyStart = -1, replyLen = 0, fd = null;
+  try {
+    fd = fs.openSync(fp, 'r');
+    const windowMin = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
+    if (hit && hit.ino === st.ino && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.size === size) {
+      if (size === 0 || verifyReplyCacheIntegrity(fd, hit)) return hit.val ? cloneReplyVal(hit.val) : null;
+    }
+    let usedIncremental = false;
+    if (hit && hit.ino === st.ino && size > hit.size && hit.size > 0 && hit.scanBoundary >= 0) {
+      const scanMin = Math.max(hit.scanBoundary, windowMin);
+      // Fast combined-tail path for large files (> SMALL_HASH_MAX) with small appends:
+      // 1 single readSync verifies old tail anchor, checks appended bytes for PLANNER_NEEDLE, and captures new tail + scanBoundary!
+      if (hit.size > SMALL_HASH_MAX && hit.anchors?.tail?.length) {
+        const oldTailOff = hit.size - hit.anchors.tail.length;
+        const combStart = Math.min(oldTailOff, scanMin);
+        const combLen = size - combStart;
+        if (combLen <= SCAN_SCRATCH.length && verifyReplyCacheIntegrity(fd, hit, true)) {
+          const comb = readExactInto(fd, SCAN_SCRATCH, combStart, combLen);
+          const tailRel = oldTailOff - combStart;
+          if (comb.length === combLen && comb.subarray(tailRel, tailRel + hit.anchors.tail.length).equals(hit.anchors.tail)) {
+            usedIncremental = true;
+            const appended = comb.subarray(scanMin - combStart);
+            const hasPlanner = appended.indexOf(PLANNER_NEEDLE) >= 0;
+            const newTailLen = Math.min(SAMPLE_BYTES, size);
+            const newTailSlice = comb.subarray(combLen - newTailLen);
+            const reuseMid = hit.anchors.midOff >= Math.floor(size * 0.2) && hit.anchors.midOff <= Math.floor(size * 0.8);
+            let anchors = hit.anchors;
+            if (reuseMid && hit.anchors.tail.length === newTailLen) {
+              newTailSlice.copy(hit.anchors.tail);
+            } else {
+              anchors = buildLargeAnchors(fd, size, hit.anchors, Buffer.from(newTailSlice));
+            }
+            const scanBoundary = findScanBoundary(fd, size, anchors.tail);
+            if (!hasPlanner) {
+              const reuseVal = hit.val && hit.replyStart >= windowMin ? hit.val : null;
+              hit.mtimeMs = st.mtimeMs; hit.ctimeMs = st.ctimeMs; hit.settledAtMs = settledAtMs;
+              hit.size = size; hit.val = reuseVal; hit.anchors = anchors; hit.scanBoundary = scanBoundary;
+              if (!reuseVal) { hit.replyStart = -1; hit.replyLen = 0; hit.replyBuf = null; hit.replyHash = ''; }
+              return reuseVal ? cloneReplyVal(reuseVal) : null;
+            }
+            scanTranscriptReverse(fp, (e, lineStart, lineLen) => { if (e?.type !== 'PLANNER_RESPONSE') return false; const c = [typeof e?.content === 'string' ? e.content.replace(/\r\n/g, '\n').trim() : '', formatAskQs(e?.tool_calls)].filter(Boolean).join('\n\n'); if (!c) return false; latest = e; combinedText = c; replyStart = lineStart; replyLen = lineLen; return true; }, { byteFilter: PLANNER_NEEDLE, knownSize: size, fd, minPosOverride: scanMin, minPosIsLineStart: scanMin === 0 || scanMin === hit.scanBoundary });
+            if (latest) {
+              const val = { text: combinedText.length > limit ? `${safeSliceUtf16(combinedText, 0, limit)}\n\n...(内容较长，已截断，完整内容见本机日志文件)` : combinedText, totalChars: combinedText.length, truncated: combinedText.length > limit, stepIndex: latest.step_index ?? null, createdAt: String(latest.created_at || ''), sourceFile: fp, askQuestions: extractAskQs(latest.tool_calls) };
+              const { replyBuf, replyHash } = captureReplyDigest(fd, replyStart, replyLen);
+              setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, settledAtMs, size, val, replyStart, replyLen, replyBuf, replyHash, prefixHash: '', anchors, scanBoundary }, 64);
+              return cloneReplyVal(val);
+            }
+            const reuseVal = hit.val && hit.replyStart >= windowMin ? hit.val : null;
+            setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, settledAtMs, size, val: reuseVal, replyStart: reuseVal ? hit.replyStart : -1, replyLen: reuseVal ? hit.replyLen : 0, replyBuf: reuseVal ? hit.replyBuf : null, replyHash: reuseVal ? hit.replyHash : '', prefixHash: '', anchors, scanBoundary }, 64);
+            return reuseVal ? cloneReplyVal(reuseVal) : null;
           }
-          const reuseVal = hit.val && hit.replyStart >= windowMin ? hit.val : null;
-          setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeNs: st.mtimeNs, size, val: reuseVal, replyStart: reuseVal ? hit.replyStart : -1, replySample: reuseVal ? hit.replySample : Buffer.alloc(0), tailSample, scanBoundary }, 64);
-          if (reuseVal) return { ...reuseVal };
-          continue;
         }
       }
-      if (!usedIncremental) {
-        scanTranscriptReverse(fp, (e, lineStart) => { if (e?.type !== 'PLANNER_RESPONSE') return false; const c = [typeof e?.content === 'string' ? e.content.replace(/\r\n/g, '\n').trim() : '', formatAskQs(e?.tool_calls)].filter(Boolean).join('\n\n'); if (!c) return false; latest = e; combinedText = c; replyStart = lineStart; return true; }, { byteFilter: PLANNER_NEEDLE, knownSize: size, fd });
-        const val = latest ? { text: combinedText.length > limit ? `${combinedText.slice(0, limit)}\n\n...(内容较长，已截断，完整内容见本机日志文件)` : combinedText, totalChars: combinedText.length, truncated: combinedText.length > limit, stepIndex: latest.step_index ?? null, createdAt: String(latest.created_at || ''), sourceFile: fp, askQuestions: extractAskQs(latest.tool_calls) } : null;
-        const tailSample = size > 0 ? readSliceSync(fd, Math.max(0, size - SAMPLE_BYTES), Math.min(SAMPLE_BYTES, size)) : Buffer.alloc(0);
-        const scanBoundary = findScanBoundary(fd, size, tailSample);
-        const replySample = val && replyStart >= 0 ? readSliceSync(fd, replyStart, Math.min(SAMPLE_BYTES, size - replyStart)) : Buffer.alloc(0);
-        setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeNs: st.mtimeNs, size, val, replyStart, replySample, tailSample, scanBoundary }, 64);
-        if (val) return { ...val };
+      if (!usedIncremental && verifyReplyCacheIntegrity(fd, hit)) {
+        usedIncremental = true;
+        scanTranscriptReverse(fp, (e, lineStart, lineLen) => { if (e?.type !== 'PLANNER_RESPONSE') return false; const c = [typeof e?.content === 'string' ? e.content.replace(/\r\n/g, '\n').trim() : '', formatAskQs(e?.tool_calls)].filter(Boolean).join('\n\n'); if (!c) return false; latest = e; combinedText = c; replyStart = lineStart; replyLen = lineLen; return true; }, { byteFilter: PLANNER_NEEDLE, knownSize: size, fd, minPosOverride: scanMin, minPosIsLineStart: scanMin === 0 || scanMin === hit.scanBoundary });
+        const prefixHash = size <= SMALL_HASH_MAX ? hashFdRange(fd, 0, size) : '';
+        const anchors = size > SMALL_HASH_MAX ? buildLargeAnchors(fd, size, hit.anchors) : null;
+        const tailBuf = anchors ? anchors.tail : readSliceSync(fd, Math.max(0, size - SAMPLE_BYTES), Math.min(SAMPLE_BYTES, size));
+        const scanBoundary = findScanBoundary(fd, size, tailBuf);
+        if (latest) {
+          const val = { text: combinedText.length > limit ? `${safeSliceUtf16(combinedText, 0, limit)}\n\n...(内容较长，已截断，完整内容见本机日志文件)` : combinedText, totalChars: combinedText.length, truncated: combinedText.length > limit, stepIndex: latest.step_index ?? null, createdAt: String(latest.created_at || ''), sourceFile: fp, askQuestions: extractAskQs(latest.tool_calls) };
+          const { replyBuf, replyHash } = captureReplyDigest(fd, replyStart, replyLen);
+          setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, settledAtMs, size, val, replyStart, replyLen, replyBuf, replyHash, prefixHash, anchors, scanBoundary }, 64);
+          return cloneReplyVal(val);
+        }
+        const reuseVal = hit.val && hit.replyStart >= windowMin ? hit.val : null;
+        setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, settledAtMs, size, val: reuseVal, replyStart: reuseVal ? hit.replyStart : -1, replyLen: reuseVal ? hit.replyLen : 0, replyBuf: reuseVal ? hit.replyBuf : null, replyHash: reuseVal ? hit.replyHash : '', prefixHash, anchors, scanBoundary }, 64);
+        return reuseVal ? cloneReplyVal(reuseVal) : null;
       }
-    } catch { continue; } finally { if (fd !== null) try { fs.closeSync(fd); } catch {} }
+    }
+    if (!usedIncremental) {
+      scanTranscriptReverse(fp, (e, lineStart, lineLen) => { if (e?.type !== 'PLANNER_RESPONSE') return false; const c = [typeof e?.content === 'string' ? e.content.replace(/\r\n/g, '\n').trim() : '', formatAskQs(e?.tool_calls)].filter(Boolean).join('\n\n'); if (!c) return false; latest = e; combinedText = c; replyStart = lineStart; replyLen = lineLen; return true; }, { byteFilter: PLANNER_NEEDLE, knownSize: size, fd });
+      const val = latest ? { text: combinedText.length > limit ? `${safeSliceUtf16(combinedText, 0, limit)}\n\n...(内容较长，已截断，完整内容见本机日志文件)` : combinedText, totalChars: combinedText.length, truncated: combinedText.length > limit, stepIndex: latest.step_index ?? null, createdAt: String(latest.created_at || ''), sourceFile: fp, askQuestions: extractAskQs(latest.tool_calls) } : null;
+      const prefixHash = size > 0 && size <= SMALL_HASH_MAX ? hashFdRange(fd, 0, size) : '';
+      const anchors = size > SMALL_HASH_MAX ? buildLargeAnchors(fd, size, null) : null;
+      const tailBuf = anchors ? anchors.tail : (size > 0 ? readSliceSync(fd, Math.max(0, size - SAMPLE_BYTES), Math.min(SAMPLE_BYTES, size)) : Buffer.alloc(0));
+      const scanBoundary = findScanBoundary(fd, size, tailBuf);
+      const { replyBuf, replyHash } = val ? captureReplyDigest(fd, replyStart, replyLen) : { replyBuf: null, replyHash: '' };
+      setBounded(REPLY_CACHE, key, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, settledAtMs, size, val, replyStart, replyLen, replyBuf, replyHash, prefixHash, anchors, scanBoundary }, 64);
+      return val ? cloneReplyVal(val) : null;
+    }
+  } catch { return null; } finally { if (fd !== null) try { fs.closeSync(fd); } catch {} }
+  return null;
+}
+
+export function extractLatestAssistantReply(brainDirOrFile, { maxChars = 28000 } = {}) {
+  const p = typeof brainDirOrFile === 'string' ? brainDirOrFile.trim() : String(brainDirOrFile || '').trim();
+  if (!p) return null;
+  const limit = Math.max(100, Number(maxChars) || 28000);
+  const { fullPath, mainPath } = resolveTranscriptPaths(p);
+  const nowMs = Date.now();
+  const tryOne = (fp, st) => {
+    const key = `${fp}|${limit}`, hit = REPLY_CACHE.get(key);
+    if (hit && hit.ino === st.ino && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.size === st.size && (nowMs > hit.settledAtMs || st.size === 0)) {
+      return hit.val ? cloneReplyVal(hit.val) : null;
+    }
+    return scanLatestAssistantReply(fp, st, limit, key, hit);
+  };
+  if (p.endsWith('.jsonl')) {
+    const mst = statFileRegular(mainPath); if (!mst) return null;
+    if (fullPath) { const fst = statFileRegular(fullPath); if (fst) { const r = tryOne(fullPath, fst); if (r) return r; } }
+    return tryOne(mainPath, mst);
   }
+  const fst = statFileRegular(fullPath); if (fst) { const r = tryOne(fullPath, fst); if (r) return r; }
+  const mst = statFileRegular(mainPath); if (mst) return tryOne(mainPath, mst);
   return null;
 }
 
@@ -281,29 +527,29 @@ export function extractStopReplyPreview({ conversationId = '', transcriptPath = 
   if (!reply && conversationId) { const d = getDesktopSessionDetail(conversationId); if (d?.lastAssistantReply) reply = { text: d.lastAssistantReply, totalChars: d.lastAssistantReplyTotalChars || d.lastAssistantReply.length }; }
   if (!reply?.text) return null;
   const norm = String(reply.text).replace(/\r\n/g, '\n').replace(/```[\s\S]*?```/g, '[代码块]').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-  return norm ? { preview: norm.length > limit ? `${norm.slice(0, limit).trimEnd()}…` : norm, totalChars: Number(reply.totalChars || norm.length), truncated: norm.length > limit } : null;
+  return norm ? { preview: norm.length > limit ? `${safeSliceUtf16(norm, 0, limit).trimEnd()}…` : norm, totalChars: Number(reply.totalChars || norm.length), truncated: norm.length > limit } : null;
 }
 
 export function extractTranscriptTurns(brainDir, { maxTurns = 6, maxCharsPerTurn = 400 } = {}) {
   if (!brainDir) return [];
   const tp = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
-  let st = null; try { st = fs.statSync(tp, { bigint: true, throwIfNoEntry: false }); } catch { return []; }
+  let st = null; try { st = fs.statSync(tp, { throwIfNoEntry: false }); } catch { return []; }
   if (!st || !st.isFile()) return [];
-  const limit = Math.max(1, maxTurns), capChars = Math.max(32, Number(maxCharsPerTurn) || 400), size = Number(st.size);
+  const limit = Math.max(1, maxTurns), capChars = Math.max(32, Number(maxCharsPerTurn) || 400), size = st.size;
   const cacheKey = `${tp}|${limit}|${capChars}`, hit = TURNS_CACHE.get(cacheKey);
-  if (hit && hit.ino === st.ino && hit.mtimeNs === st.mtimeNs && hit.size === size) return hit.val.map((t) => ({ ...t }));
+  if (hit && hit.ino === st.ino && hit.mtimeMs === st.mtimeMs && hit.size === size) return hit.val.map((t) => ({ ...t }));
   const rev = [];
   try {
     scanTranscriptReverse(tp, (e) => {
       const type = String(e?.type || ''); if (type !== 'USER_INPUT' && type !== 'PLANNER_RESPONSE') return false;
       const cleaned = type === 'USER_INPUT' ? cleanUserInput(e.content) : [String(e.content || '').replace(/\s+/g, ' ').trim(), formatAskQs(e.tool_calls)].filter(Boolean).join('\n');
       if (!cleaned) return false;
-      rev.push({ role: type === 'USER_INPUT' ? 'user' : 'assistant', stepIndex: e.step_index ?? null, createdAt: String(e.created_at || ''), text: cleaned.length > capChars ? `${cleaned.slice(0, capChars)}...` : cleaned });
+      rev.push({ role: type === 'USER_INPUT' ? 'user' : 'assistant', stepIndex: e.step_index ?? null, createdAt: String(e.created_at || ''), text: cleaned.length > capChars ? `${safeSliceUtf16(cleaned, 0, capChars)}...` : cleaned });
       return rev.length >= limit;
     }, { byteFilter: TURN_NEEDLES, knownSize: size });
   } catch { return []; }
   const out = rev.reverse();
-  setBounded(TURNS_CACHE, cacheKey, { ino: st.ino, mtimeNs: st.mtimeNs, size, val: out }, 64);
+  setBounded(TURNS_CACHE, cacheKey, { ino: st.ino, mtimeMs: st.mtimeMs, size, val: out }, 64);
   return out.map((t) => ({ ...t }));
 }
 
@@ -321,14 +567,21 @@ export function getDesktopSessionMetaMap(conversationIds = []) {
 
 export function getDesktopSessionMeta(conversationId) {
   const target = String(conversationId || '').trim(); if (!target) return null;
-  let best = null; const escaped = target.replace(/[\\%_]/g, '\\$&'), cliIds = getCliNativeConversationSet();
-  for (const store of getAppStores()) {
-    const dbPath = store.dbPath, stamp = getDbStamp(dbPath); if (!stamp) continue;
-    const key = `${dbPath}|${stamp}|${cliNativeCache.stamp}|${target}`;
-    if (META_QUERY_CACHE.has(key)) { const c = META_QUERY_CACHE.get(key); if (c && preferCand(c, best)) best = c; continue; }
-    const cand = withStoreDb(dbPath, 1000, (p) => { const row = p.exactStmt?.get(target) || p.prefixStmt?.get(`${escaped}%`); return row ? rowToMeta(row, store, cliIds) : null; }, stamp);
-    setBounded(META_QUERY_CACHE, key, cand, 512); if (cand && preferCand(cand, best)) best = cand;
+  const stores = getAppStores(), cliIds = getCliNativeConversationSet();
+  for (let i = 0; i < stores.length; i += 1) getDbStamp(stores[i].dbPath);
+  const fullKey = `${storeEpoch}|${target}`;
+  if (META_QUERY_CACHE.has(fullKey)) {
+    const cached = META_QUERY_CACHE.get(fullKey);
+    return cached ? { ...cached } : null;
   }
+  let best = null;
+  const escaped = target.replace(/[\\%_]/g, '\\$&');
+  for (let i = 0; i < stores.length; i += 1) {
+    const store = stores[i], stamp = getDbStamp(store.dbPath); if (!stamp) continue;
+    const cand = withStoreDb(store.dbPath, 1000, (p) => { const row = p.exactStmt?.get(target) || p.prefixStmt?.get(`${escaped}%`); return row ? rowToMeta(row, store, cliIds) : null; }, stamp);
+    if (cand && preferCand(cand, best)) best = cand;
+  }
+  setBounded(META_QUERY_CACHE, fullKey, best, 512);
   return best ? { ...best } : null;
 }
 
@@ -340,12 +593,10 @@ export function getDesktopSessionDetail(conversationId) {
   return { ...match, turns, lastAssistantReply: latestReply?.text || '', lastAssistantReplyTotalChars: latestReply?.totalChars || 0, lastAssistantReplyTruncated: Boolean(latestReply?.truncated), lastAssistantReplyStepIndex: latestReply?.stepIndex ?? null, lastAssistantReplyCreatedAt: latestReply?.createdAt || '', transcriptFile: latestReply?.sourceFile || '' };
 }
 
-export const formatRelativeTime = (ms) => { if (!ms) return '未知时间'; const s = Math.max(0, Math.floor((Date.now() - ms) / 1000)), m = Math.floor(s / 60), h = Math.floor(m / 60); return s < 60 ? `${s} 秒前` : m < 60 ? `${m} 分钟前` : h < 24 ? `${h} 小时前` : `${Math.floor(h / 24)} 天前`; };
-
 export function buildDesktopHandoffContext(detail, { maxTurns = 6, maxLastReplyChars = 6000 } = {}) {
   const turns = Array.isArray(detail?.turns) ? detail.turns.slice(-maxTurns) : [], lastReply = String(detail?.lastAssistantReply || '').trim();
   const excerpt = lastReply && turns.length && turns.at(-1)?.role === 'assistant' ? turns.slice(0, -1) : turns, lim = Math.max(200, Number(maxLastReplyChars) || 6000);
-  return ['[电脑端对话上下文接管]', `你正在飞书端接管并延续一个来自「${detail?.sourceLabel || '桌面端 App'}」的历史对话（只读上下文接力）：`, `- 原会话 ID：${detail?.id || '未知'}`, `- 原对话标题：${detail?.title || '(无标题)'}`, detail?.workspace && `- 原工作目录：${detail.workspace}`, detail?.stepCount && `- 累计步数：${detail.stepCount}`, detail?.transcriptFile && `- 原对话完整日志：${detail.transcriptFile}`, detail?.running && '- 注意：原桌面端会话在扫描时显示为运行中，请在需要修改文件前先确认当前目录状态。', ...(excerpt.length ? ['', '最近对话摘录：', ...excerpt.map((t) => `- ${t.role === 'user' ? '用户' : '助手'}：${t.text}`)] : !lastReply && detail?.preview ? ['', `对话预览：${detail.preview}`] : []), ...(lastReply ? ['', '电脑端最后一条模型回复：', lastReply.length > lim ? `${lastReply.slice(0, lim)}...\n(完整内容可读取上方原对话完整日志)` : lastReply] : []), '', '请基于以上上下文直接响应用户接下来的请求：'].filter((x) => typeof x === 'string').join('\n');
+  return ['[电脑端对话上下文接管]', `你正在飞书端接管并延续一个来自「${detail?.sourceLabel || '桌面端 App'}」的历史对话（只读上下文接力）：`, `- 原会话 ID：${detail?.id || '未知'}`, `- 原对话标题：${detail?.title || '(无标题)'}`, detail?.workspace && `- 原工作目录：${detail.workspace}`, detail?.stepCount && `- 累计步数：${detail.stepCount}`, detail?.transcriptFile && `- 原对话完整日志：${detail.transcriptFile}`, detail?.running && '- 注意：原桌面端会话在扫描时显示为运行中，请在需要修改文件前先确认当前目录状态。', ...(excerpt.length ? ['', '最近对话摘录：', ...excerpt.map((t) => `- ${t.role === 'user' ? '用户' : '助手'}：${t.text}`)] : !lastReply && detail?.preview ? ['', `对话预览：${detail.preview}`] : []), ...(lastReply ? ['', '电脑端最后一条模型回复：', lastReply.length > lim ? `${safeSliceUtf16(lastReply, 0, lim)}...\n(完整内容可读取上方原对话完整日志)` : lastReply] : []), '', '请基于以上上下文直接响应用户接下来的请求：'].filter((x) => typeof x === 'string').join('\n');
 }
 
 export const isSubagentConversation = (conversationId) => { const id = String(conversationId || '').trim(); return Boolean(id && getAppStores().some((s) => Number(withStoreDb(s.dbPath, 500, (p) => p.depthStmt?.get(id)?.depth || 0)) > 0)); };

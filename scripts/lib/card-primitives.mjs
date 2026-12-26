@@ -1,8 +1,26 @@
 export const sanitizeForFeishuMarkdown = (text) => {
   if (!text) return '';
   let s = String(text);
-  if (s.includes('\0')) s = s.replace(/\0/g, '');
-  if (s.includes('file://')) s = s.replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/g, '`$1`');
+  if (s.indexOf('\0') >= 0) s = s.replace(/\0/g, '');
+  let idx = s.indexOf('](file://');
+  if (idx >= 0) {
+    const parts = [];
+    let last = 0;
+    while (idx >= 0) {
+      const prevClose = idx >= 1 ? s.lastIndexOf(']', idx - 1) : -1;
+      const searchFrom = Math.max(last, prevClose + 1);
+      const openBr = s.indexOf('[', searchFrom);
+      const closePar = s.indexOf(')', idx + 9);
+      if (openBr >= searchFrom && openBr + 1 < idx && closePar > idx + 9) {
+        parts.push(s.slice(last, openBr), '`', s.slice(openBr + 1, idx), '`');
+        last = closePar + 1;
+        idx = s.indexOf('](file://', last);
+        continue;
+      }
+      idx = s.indexOf('](file://', idx + 9);
+    }
+    if (last > 0) { parts.push(s.slice(last)); return parts.join(''); }
+  }
   return s;
 };
 
@@ -63,7 +81,7 @@ export function buildSectionedCard({ title, template = 'blue', markdown = '', se
     const hasMd = Boolean(s?.markdown && String(s.markdown).trim());
     if (!validRows.length && !hasMd) continue;
     if (s.divider !== false) elements.push({ tag: 'hr' });
-    if (s.title) elements.push({ tag: 'markdown', content: `<font color='grey'>**${s.title}**</font>`, text_size: 'notation' });
+    if (s.title) elements.push({ tag: 'markdown', content: `<font color='grey'>**${escFooterText(s.title)}**</font>`, text_size: 'notation' });
     if (hasMd) elements.push({ tag: 'markdown', content: s.markdown });
     pushButtonRows(elements, validRows);
   }

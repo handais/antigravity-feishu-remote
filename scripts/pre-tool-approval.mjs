@@ -3,32 +3,8 @@ if (process.env.FEISHU_REMOTE_BRIDGE_CHILD !== '1') process.exit(0);
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'create_file', 'apply_patch']);
 const writeDecision = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
-function readStdinWithStatus(timeoutMs = 2000) {
-  return new Promise((resolve) => {
-    if (process.stdin.isTTY) return resolve({ data: '', timedOut: false });
-    let data = '', settled = false;
-    const finish = (timedOut) => { if (!settled) { settled = true; clearTimeout(timer); resolve({ data, timedOut }); } };
-    const timer = setTimeout(() => finish(true), timeoutMs); timer.unref();
-    process.stdin.setEncoding('utf8'); process.stdin.on('data', (c) => { data += c; }); process.stdin.on('end', () => finish(false)); process.stdin.on('error', () => finish(false)); process.stdin.resume();
-  });
-}
-
-function findLatestChatByConvId(chats, convId) {
-  let best = null, bestAt = -1;
-  for (const [k, c] of Object.entries(chats || {})) {
-    if (!c || c.conversationId !== convId) continue;
-    const at = Number(c.lastActiveAt || 0);
-    if (!best || at > bestAt) { best = [k, c]; bestAt = at; }
-  }
-  return best;
-}
-
-function splitSessionKey(key) {
-  const s = String(key || '').trim(), idx = s.indexOf('#');
-  return idx >= 0 ? { chatId: s.slice(0, idx), threadRootId: s.slice(idx + 1) } : { chatId: s, threadRootId: '' };
-}
-
 async function run() {
+  const { parseSessionKey, readStdinWithStatus } = await import('./lib/io-utils.mjs');
   const { data: rawStdin, timedOut } = await readStdinWithStatus(2000);
   if (timedOut) { writeDecision({ decision: 'deny', reason: 'Approval hook timed out reading stdin payload (fail-closed).' }); return; }
   let payload = {};
@@ -65,7 +41,7 @@ async function run() {
   }
   if (!commandLine || !risk.risky) return;
 
-  const [{ loadConfigReadonly, loadStateReadonly, resolveOwnerOpenId, resolveRiskyApprovalEnabled, stripProcessProxyEnv }, guard] = await Promise.all([
+  const [{ findLatestChatByConvId, loadConfigReadonly, loadStateReadonly, resolveOwnerOpenId, resolveRiskyApprovalEnabled, stripProcessProxyEnv }, guard] = await Promise.all([
     import('./lib/config.mjs'),
     guardMod ? Promise.resolve(guardMod) : import('./lib/command-guard.mjs'),
   ]);
@@ -81,7 +57,7 @@ async function run() {
   let chatId = process.env.FEISHU_REMOTE_CHAT_ID || '', sessionKey = process.env.FEISHU_REMOTE_SESSION_KEY || '', threadRootId = process.env.FEISHU_REMOTE_THREAD_ROOT_ID || '';
   if (!chatId && matched) {
     sessionKey = matched[0];
-    ({ chatId, threadRootId } = splitSessionKey(sessionKey));
+    ({ chatId, threadRootId } = parseSessionKey(sessionKey));
   }
   if (!chatId) chatId = (openId ? state.lastP2pChatByOpenId?.[openId] : '') || '';
   sessionKey = sessionKey || chatId || openId;

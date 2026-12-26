@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSafeCliConversationId, isValidModelName, listAgyModels, VALID_EFFORTS, VALID_MODES } from './agy-runner.mjs';
-import { loadState, resolveOwnerOpenId, resolveRiskyApprovalEnabled, resolveStopNotifyMode, updateConfig, updateState } from './config.mjs';
+import { loadStateReadonly, resolveOwnerOpenId, resolveRiskyApprovalEnabled, resolveStopNotifyMode, updateConfig, updateState } from './config.mjs';
 import {
   buildAgySkillsCard, buildCard, buildControlPanelCard, buildDesktopSessionsCard, buildDirSearchCard, buildDirsCard,
   buildEffortCard, buildGitStatusCard, buildNewSessionCard, buildNotifyCard, buildPluginUpdateCard, buildQueueListCard,
@@ -18,7 +18,7 @@ import { checkPluginUpdateAsync } from './plugin-update.mjs';
 import {
   buildCurrentOpsCard, buildModelsCard, buildSessionsCard, collectFeishuSessions, collectGitInfoAsync,
   enforceTempFullExpiry, expandHomePath, formatHelpMarkdown, formatTimeoutLabel, formatUptime, getOrCreateChatState,
-  normalizeTempMinutes, parseTimeoutArg, replySimpleCard, resetChatToNewSession, resolveDefaultTopicChatId,
+  normalizeTempMinutes, parseTimeoutArg, replySimpleCard, resetChatToNewSession, resolveChatStateSnapshot, resolveDefaultTopicChatId,
   resolveEffectiveTimeoutSeconds, togglePinFavoriteDir,
 } from './bridge-helpers.mjs';
 import { buildGoalBoardCard, buildPlanBoardCard, buildScheduleBoardCard, buildSwarmBoardCard, collectRunningTasksSnapshot, formatCompactDuration, inspectCommandBoardTelemetry } from './command-boards.mjs';
@@ -29,7 +29,7 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
   const { client, startedAt, bootCodeHash, activeRuns, runner, stopWsForRestart, recordCardThread = () => {} } = ctx;
   const trimmed = String(text || '').trim(), wsIdx = trimmed.search(/\s/), cmd = (wsIdx === -1 ? trimmed : trimmed.slice(0, wsIdx)).toLowerCase(), arg = wsIdx === -1 ? '' : trimmed.slice(wsIdx + 1).trim();
   const runKey = sessionKey || chatId || openId;
-  let state = loadState(), chatState = getOrCreateChatState(state, runKey, config);
+  let state = loadStateReadonly(), chatState = resolveChatStateSnapshot(state, runKey, config);
   if (chatState.mode === 'full' && Number(chatState.fullExpiresAt || 0) > 0 && Date.now() >= Number(chatState.fullExpiresAt)) {
     let expired = false;
     state = updateState((l) => { const t = getOrCreateChatState(l, runKey, config); expired = enforceTempFullExpiry(l, t).expired; if (expired) t.persistentSession = false; chatState = t; });
@@ -107,10 +107,10 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
       const sub = arg.trim().toLowerCase();
       if (sub === 'set') {
         if (!replyInThread || !chatId) return say('orange', '⚠️ 请在话题群内使用 `/topic set`', '请在飞书「话题群」的任意消息或话题楼里发送 `/topic set`，即可将该群设为「🧵 新开话题接管」的默认目标群。');
-        updateConfig((c) => { c.notifications.defaultTopicChatId = chatId; }); config.notifications.defaultTopicChatId = chatId; state = updateState((s) => { s.lastTopicChatId = chatId; });
+        config = updateConfig((c) => { c.notifications.defaultTopicChatId = chatId; }); state = updateState((s) => { s.lastTopicChatId = chatId; });
         return say('green', '🧵 已绑定默认接管话题群', `已将当前话题群（\`${chatId}\`）设为默认接管群。以后在私聊点「🧵 新开话题接管」时，会自动在此群创建独立话题楼。`);
       }
-      if (sub === 'clear' || sub === 'reset') { updateConfig((c) => { c.notifications.defaultTopicChatId = ''; }); config.notifications.defaultTopicChatId = ''; return say('grey', '🧹 已清除手动指定的默认话题群', '后续将恢复自动识别最近活跃的话题群。'); }
+      if (sub === 'clear' || sub === 'reset') { config = updateConfig((c) => { c.notifications.defaultTopicChatId = ''; }); return say('grey', '🧹 已清除手动指定的默认话题群', '后续将恢复自动识别最近活跃的话题群。'); }
       const res = resolveDefaultTopicChatId(state, config, chatId, Boolean(replyInThread)), cfgId = String(config?.notifications?.defaultTopicChatId || '').trim();
       return say(res ? 'blue' : 'grey', '🧵 默认接管话题群', `- **当前生效话题群**：\`${res || '(未绑定，请先在话题群发消息或 /topic set)'}\`\n${cfgId ? '- **来源**：手动指定（`defaultTopicChatId`）' : '- **来源**：自动记忆最近活跃话题群'}\n\n用法：在话题群发送 \`/topic set\` 绑定，\`/topic clear\` 清除手动绑定。`);
     },
@@ -122,7 +122,7 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
     },
     '/guard': () => {
       const sub = arg.trim().toLowerCase();
-      if (['on', 'enable', '开', 'off', 'disable', '关'].includes(sub)) { const nv = ['on', 'enable', '开'].includes(sub) ? 'on' : 'off'; updateConfig((c) => { c.security.riskyCommandApproval = nv; }); config.security.riskyCommandApproval = nv; }
+      if (['on', 'enable', '开', 'off', 'disable', '关'].includes(sub)) { const nv = ['on', 'enable', '开'].includes(sub) ? 'on' : 'off'; config = updateConfig((c) => { c.security.riskyCommandApproval = nv; }); }
       else if (sub) return say('orange', '⚠️ /guard 用法提示', '用法：`/guard`（查看状态）、`/guard on`（开启高危命令审批）、`/guard off`（关闭）。', [PANEL_BTN]);
       const en = resolveRiskyApprovalEnabled(config), sec = Math.max(15, Math.min(160, Number(config.security?.approvalTimeoutSeconds || 120)));
       return say(en ? 'green' : 'grey', '🛡️ 高危命令飞书审批', `- **当前状态**：${en ? '🛡️ **已开启**' : '⚪ **已关闭**'}\n- **审批超时**：\`${sec}s\`（超时默认拒绝 Fail-Closed）\n- **拦截范围**：\`rm -rf\`、\`git push --force\`、\`git reset --hard\`、\`sudo\`、\`curl | sh\`、系统目录覆写等高危命令`, [[{ label: en ? '⚪ 关闭高危审批' : '🛡️ 开启高危审批', type: en ? 'default' : 'primary', value: { cmd: 'guard_toggle', arg: en ? 'off' : 'on', inplace: true } }, ...PANEL_BTN]]);
@@ -158,7 +158,7 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
       try { const sent = await sendLocalMedia(client, { receiveId: chatId || openId, receiveIdType: chatId ? 'chat_id' : 'open_id', filePath: targetFile, forceFile, replyToMessageId: replyTargetId, replyInThread }); await say('green', sent.kind === 'image' ? '🖼️ 图片已发送' : '📎 文件已发送', `- **文件名**：\`${sent.fileName}\`\n- **路径**：\`${targetFile}\`\n- **大小**：\`${(sent.sizeBytes / 1024).toFixed(1)} KB\``); }
       catch (err) { await say('red', '❌ 发送文件失败', `${err?.message || err}\n\n如提示无权限，请在飞书开放平台开通 \`im:resource\` 权限并发布版本。`); }
     },
-    '/pin': () => { const { resolved, removed } = togglePinFavoriteDir(updateConfig, config, chatState.cwd, canonicalizeDirPath); return say('green', '📌 快捷目录已更新', `${removed ? '已从快捷目录取消收藏' : '已收藏到控制面板快捷目录'}：\`${resolved}\``, [[{ label: '⚙️ 打开控制面板', type: 'primary', value: { cmd: 'panel' } }]]); },
+    '/pin': () => { const pinRes = togglePinFavoriteDir(updateConfig, config, chatState.cwd, canonicalizeDirPath); config = pinRes.config; return say('green', '📌 快捷目录已更新', `${pinRes.removed ? '已从快捷目录取消收藏' : '已收藏到控制面板快捷目录'}：\`${pinRes.resolved}\``, [[{ label: '⚙️ 打开控制面板', type: 'primary', value: { cmd: 'panel' } }]]); },
     '/add-dir': () => {
       const sub = arg.trim(), cur = Array.isArray(chatState.addDirs) ? [...chatState.addDirs] : [], save = (n) => { mutateChat((t) => { t.addDirs = n; }); runner?.releasePersistentSession?.(runKey); };
       if (!sub || /^list$/i.test(sub)) return say('blue', '📂 会话附加目录 (--add-dir)', `当前主目录：\`${chatState.cwd}\`\n\n${cur.length ? cur.map((d, i) => `${i + 1}. \`${d}\``).join('\n') : '_（当前未附加额外参考目录）_'}\n\n用法：\`/add-dir <路径>\` · \`/add-dir rm <序号|路径>\` · \`/add-dir clear\``);
@@ -180,7 +180,7 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
       const req = arg.trim().toLowerCase(), cur = String(config?.agy?.engine || 'acp').trim().toLowerCase() === 'stream-json' ? 'stream-json' : 'acp', acp = runner?.acpClient?.getStats?.() || null;
       if (!req) return say('blue', '⚡ 执行引擎配置', `- **当前引擎**：\`${cur}\`${cur === 'acp' ? (acp?.running ? `（在线 · PID \`${acp.pid}\` · 已加载 ${acp.loadedSessions} 个会话）` : '（待命）') : ''}\n- **\`acp\`（默认推荐）**：单常驻 \`agy acp --stdio\` 复用，低内存、4ms 热切模式/模型、原生多模态直传、零轮询审批（异步定时/多代理自动路由热池）\n- **\`stream-json\`**：传统多进程热池模式（兼容旧版 \`agy\` 或排障使用）\n\n用法：\`/engine acp\` 或 \`/engine stream-json\``);
       if (req !== 'acp' && req !== 'stream-json') return say('orange', '⚠️ 无效引擎名称', '仅支持 `/engine acp` 或 `/engine stream-json`。');
-      updateConfig((c) => { c.agy.engine = req; }); config.agy.engine = req;
+      config = updateConfig((c) => { c.agy.engine = req; });
       let note = '';
       if (req === 'stream-json') { if ((acp?.activeTurns || 0) > 0) note = `\n\n> ⚠️ 当前仍有 \`${acp.activeTurns}\` 个进行中的 ACP 任务，已保留其运行直至自然完成，新对话将立即改用 \`stream-json\`。`; else runner?.acpClient?.disposeAll?.({ immediate: true }); }
       else runner?.releasePersistentSession?.(runKey);
@@ -202,7 +202,7 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
       if (!arg) return replyCard(buildTimeoutCard({ chatState, config }));
       const secs = parseTimeoutArg(arg);
       if (secs === null) return say('orange', '⚠️ 超时参数格式无效', `未能解析 \`${arg}\`。\n示例：\`/timeout 60\`、\`/timeout 2h\`、\`/timeout 90s\`、\`/timeout 0\`（不限时）`, [[{ label: '⏱️ 超时设置', value: { cmd: 'timeout_menu' } }, ...PANEL_BTN]]);
-      updateConfig((c) => { c.agy.timeoutSeconds = secs; }); config.agy.timeoutSeconds = secs;
+      config = updateConfig((c) => { c.agy.timeoutSeconds = secs; });
       const hadOv = chatState.timeoutSeconds !== undefined && chatState.timeoutSeconds !== null; if (hadOv) mutateChat((c) => { delete c.timeoutSeconds; });
       return say('green', '⏱️ 已更新单轮超时设置', [`- **最新超时**：\`${formatTimeoutLabel(secs)}\``, hadOv && '- **已清除本会话覆盖**：当前会话将立即使用新的全局超时', secs === 0 ? '- **说明**：任务将一直运行到自然结束（可随时点卡片「🛑 立即中止」或发 `/stop`）' : '- **说明**：超过 10 分钟的长任务会自动切为全卡节流刷新，保证持续更新与最终送达'].filter(Boolean).join('\n'), [[{ label: '⏱️ 超时设置', value: { cmd: 'timeout_menu' } }, ...PANEL_BTN]]);
     },
@@ -214,7 +214,7 @@ export async function handleSlashCommand(ctx, { text, chatId, openId = '', messa
       return say('green', '🎛️ 已切换推理强度', `当前推理强度已设置为：\`${isDef ? 'default (随 CLI 配置)' : eff}\``, [PANEL_BTN]);
     },
     '/notify': () => {
-      const apply = (mode, awaySec) => { updateConfig((c) => { if (awaySec !== undefined) c.notifications.awayIdleSeconds = awaySec; c.notifications.stopNotifyMode = mode; c.notifications.stopHookEnabled = mode !== 'off'; }); if (awaySec !== undefined) config.notifications.awayIdleSeconds = awaySec; config.notifications.stopNotifyMode = mode; config.notifications.stopHookEnabled = mode !== 'off'; return replyCard(buildNotifyCard({ config })); };
+      const apply = (mode, awaySec) => { config = updateConfig((c) => { if (awaySec !== undefined) c.notifications.awayIdleSeconds = awaySec; c.notifications.stopNotifyMode = mode; c.notifications.stopHookEnabled = mode !== 'off'; }); return replyCard(buildNotifyCard({ config })); };
       if (cmd === '/mute') return apply('off'); if (cmd === '/unmute') return apply('on'); if (!arg) return replyCard(buildNotifyCard({ config }));
       const [mArg, tArg] = arg.trim().toLowerCase().split(/\s+/);
       if (['on', 'always', '开'].includes(mArg)) return apply('on'); if (['off', 'mute', '关'].includes(mArg)) return apply('off');
